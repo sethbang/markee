@@ -147,7 +147,8 @@ two Quick Look extensions under `Contents/PlugIns/`.
   - `app.js` — IIFE wrapping `render`, `scrollToHeading`, `exportStandalone`,
     `reflow`, `renderedText`, `setZoom`, `applySettings`, `find`/`clearFind`,
     `toast`, `setEditStandIn` (the open Quick Edit stands in for a heading
-    it hides, for scrolling and the active-heading pick), `isReadOnly` (read by
+    it hides, for scrolling and the active-heading pick), `setTaskChecked`
+    (Swift resets a refused click's box during a Quick Edit), `isReadOnly` (read by
     `quick-edit.js`), plus the task-toggle, `#fragment` and in-window `.md`-link
     navigation handlers. Exposes `window.markee`.
   - `util.js` — pure helpers (`slugify`, `pickActiveHeading`, find/selection
@@ -247,8 +248,8 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `display: contents`, is NOT `markee-chrome`, and is unwrapped by
   `exportStandalone` and `renderedText`; any child/sibling selector in
   `theme.css` must account for it, as the lede rules do.
-- **Swift's `toggleTask` re-reads the file before writing** and bails if the target line no longer matches `TaskToggle`'s regex (which must accept every marker render-core stamps: bullets, `1.`/`1)`, `>` prefixes). This is the only protection against clobbering concurrent edits in another editor. Keep it. Every bail re-renders from disk so the clicked checkbox snaps back.
-- **`toggleTask` writes back byte-compatibly**: through symlinks (to the resolved target), in the encoding and BOM `readDecodedFile` detected.
+- **Swift's `toggleTask` re-reads the file before writing** and bails unless the target line still matches `TaskToggle`'s regex (which must accept every marker render-core stamps: bullets, `1.`/`1)`, `>` prefixes) AND equals that line of `lastGoodSource` apart from the `[ ]`/`[x]` mark (`TaskToggle.toggledText(_:matching:line:checked:)`). The regex alone is NOT enough: an outside edit can shift a different task onto the clicked line, and re-renders pause for minutes during a Quick Edit. This comparison is the protection against clobbering concurrent edits; keep it. `lastGoodSource` is the text last sent to the page, so one render in flight is a known (IPC-sized) gap. Sources with a lone `\r` (on disk or rendered) are refused (`hasLoneCR`), and unwritable files are refused by `writeBack`. A drift bail re-renders from disk so the clicked checkbox snaps back (with an edit open it only raises the page's notice); refusals where nothing on disk changed (read-only, encoding, failed write) never raise that notice, and during an edit reset just the clicked box via `setTaskChecked`.
+- **Every write to the user's file goes through `PreviewController.writeBack`** (task toggle and Quick Edit save; never add a writer that bypasses it). It re-checks `isFileWritable`, then writes byte-compatibly: through symlinks (to the resolved target), in the encoding and BOM `readDecodedFile` detected. Writes go through `writePreservingMetadata` (`replaceItemAt`, or in place when hard-linked) so xattrs/Finder tags, mode and hard links survive — never `Data.write(.atomic)`.
 - **Line endings are preserved** in `TaskToggle` by splitting on `"\n"`, leaving trailing `\r` inside each line, and joining on `"\n"`. Don't "normalize" them.
 - **`Resources/Support Markee.md` must contain no task checkboxes.** It's opened from the read-only app bundle; a `- [ ]`/`- [x]` would invite a task-toggle write-back that fails against the signed bundle. Keep the support-nudge copy checkbox-free.
 - **Bumping a vendored library means regenerating the manifest in the same diff.** Change the URL/version in `scripts/fetch-vendor.sh`, run `just clean` (or `rm -rf Resources/web/vendor`) so the bumped file is actually re-downloaded rather than skipped (`fetch-vendor.sh` skips any existing non-empty output file), then `scripts/fetch-vendor.sh --write-manifest`, and commit the updated `scripts/vendor.sha256` alongside — otherwise the next fetch fails integrity verification.
@@ -260,23 +261,27 @@ two Quick Look extensions under `Contents/PlugIns/`.
   the edit open) unless the lines still equal what the editor opened with, so a
   concurrent edit elsewhere is never clobbered; it ignores `blockEdit` unless an
   edit is open (a repeated ⌘↩ must not apply twice). Re-renders pause while an
-  edit is open (watcher changes and task-toggle bails only raise a notice;
-  `index-ready` is skipped), and
+  edit is open (outside watcher changes and task-toggle drift bails only
+  raise a notice; `index-ready` is skipped), and
   `quickEdit` is cleared BEFORE the write so the watcher event for our own save
-  is an ordinary re-render. Writes keep the symlink target, encoding/BOM and
-  per-line `\r` like `toggleTask`; `BlockEdit`'s doc comment pins which `\r`
+  is an ordinary re-render. Writes go through `writeBack`, keeping the symlink
+  target, encoding/BOM, metadata and per-line `\r`; `BlockEdit`'s doc comment pins which `\r`
   each new line gets. A source with a lone `\r` is never editable (markdown-it
-  counts it as a line break, `split("\n")` doesn't). Everything injected carries `markee-chrome`,
+  counts it as a line break, `split("\n")` doesn't); task toggles refuse such
+  sources too. Everything injected carries `markee-chrome`,
   and none of it exists when `readOnly` or the file isn't writable.
-  `saveBlockEdit` re-checks writability (an atomic write would replace even a
-  0444 file) and refuses with a banner; the main-menu item is greyed when the
-  file isn't writable, but stays enabled while an edit is open so a refused
-  save can be retried. Own writes set `lastSelfWrite`; `consumeSelfWrite`
-  matches the watcher's next event against those bytes once (cleared on
-  navigation), so only outside changes count as re-renders watched. A clean
+  `writeBack` re-checks writability for every save and toggle (swapping in a
+  replacement would succeed even on a 0444 file) and refuses with a banner:
+  `isFileWritable` needs the file and, unless it is hard linked (rewritten in
+  place, `rewritesInPlace`), its folder. The main-menu item is greyed when that
+  fails, but stays enabled while an edit is open so a refused save can be
+  retried; a `.failed` write restores `quickEdit` so the retry is accepted.
+  Own writes set `lastSelfWrite`; `consumeSelfWrite` matches the watcher's
+  next event against those bytes once (cleared on navigation), so only outside
+  changes count as re-renders watched or raise the disk-changed notice. A clean
   edit is closed inside `confirmDiscardQuickEdit` so the page's closing
   `editState` doesn't render twice; a WebContent crash reload re-reads disk.
-  `onJSCall` and `appBundleURL` are test hooks.
+  `onJSCall`, `writeFile` and `appBundleURL` are test hooks.
 - **Renaming the app means updating four things in lockstep**: bundle id (`com.markee.preview`), URL schemes (`markee-app`, `markee-doc`), JS global (`window.markee`), and the `webkit.messageHandlers` name (`markee`).
 - **The custom titlebar relies on `WindowAccessor` flipping `titlebarAppearsTransparent` / `titleVisibility` / `.fullSizeContentView` on the host `NSWindow`.** SwiftUI's `.toolbar` modifier reintroduces a toolbar area — don't add it back. The traffic-light gutter in `MarkeeTitlebar` is reserved by `leftGutter: 78` and mirrored on the right; the centered filename's symmetric inset (`titleInset`) is derived from the gutter plus the toggle and chevron widths, so adding a titlebar control means adding its width there. The filename truncates (middle) rather than drawing under the controls.
 - **`pickActiveHeading` (util.js) and the IntersectionObserver (app.js) are paired.** The observer uses `rootMargin: "0px 0px -80% 0px"` to fire when a heading enters the top 20% of the viewport; the helper picks the last heading whose top is ≤ 20% of viewport height. If you change one, change the other to match.

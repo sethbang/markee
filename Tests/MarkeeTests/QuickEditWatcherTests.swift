@@ -77,6 +77,169 @@ final class QuickEditWatcherTests: XCTestCase {
         withExtendedLifetime(controller) {}
     }
 
+    /// Re-renders pause while an edit is open, so the page's task lines go
+    /// stale after an outside edit: a click must not tick the shifted line.
+    func test_taskToggleAfterOutsideShiftDuringEditWritesNothing() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n- [ ] b\n- [ ] c\n")
+        send(controller, ["kind": "ready"])
+        var calls: [String] = []
+        controller.onJSCall = { fn, _ in calls.append(fn) }
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+        let shifted = "- [ ] new\n- [ ] a\n- [ ] b\n- [ ] c\n"
+        try Data(shifted.utf8).write(to: file, options: .atomic)
+        await settle()
+        XCTAssertTrue(calls.contains("noticeQuickEdit"), "the outside change raises the notice")
+        calls.removeAll()
+
+        send(controller, ["kind": "taskToggle", "line": 1, "checked": true])
+        await settle()
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), shifted)
+        XCTAssertEqual(calls, [], "no write, so no watcher event, render or second notice")
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_taskToggleSurvivesAnUnrelatedOutsideEditDuringEdit() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n- [ ] b\n")
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+        try Data("- [ ] a\n- [ ] b\nappended\n".utf8).write(to: file, options: .atomic)
+        await settle()
+
+        send(controller, ["kind": "taskToggle", "line": 1, "checked": true])
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n- [x] b\nappended\n")
+        withExtendedLifetime(controller) {}
+    }
+
+    /// A box ticked outside the open edit is Markee's own write: the page
+    /// already shows it, so it must not read as an outside change.
+    func test_ownTaskToggleDuringEditRaisesNoDiskNotice() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n\nb\n")
+        send(controller, ["kind": "ready"])
+        var calls: [String] = []
+        controller.onJSCall = { fn, _ in calls.append(fn) }
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        await settle()
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [x] a\n\nb\n")
+        XCTAssertFalse(calls.contains("noticeQuickEdit"), "own write is not a disk change")
+        XCTAssertFalse(calls.contains("render"), "a re-render would take the open edit with it")
+
+        try Data("outside\n".utf8).write(to: file, options: .atomic)
+        await settle()
+        XCTAssertTrue(calls.contains("noticeQuickEdit"), "an outside change still raises the notice")
+        XCTAssertFalse(calls.contains("render"))
+        withExtendedLifetime(controller) {}
+    }
+
+    /// A hard-linked file is rewritten in place rather than replaced; the
+    /// watcher must still read that as Markee's own write.
+    func test_ownWritesToHardLinkedFileAreNotOutsideChanges() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n\nb\n")
+        try FileManager.default.linkItem(at: file, to: tempDir.appendingPathComponent("linked.md"))
+        await settle()
+        send(controller, ["kind": "ready"])
+        var calls: [String] = []
+        var rendered: [String] = []
+        controller.onJSCall = { fn, args in
+            calls.append(fn)
+            if fn == "render", let source = (args.first as? [String: Any])?["source"] as? String {
+                rendered.append(source)
+            }
+        }
+        let before = rerenders
+
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        await settle()
+        XCTAssertEqual(rerenders, before, "task toggle's own write")
+        XCTAssertEqual(rendered.last, "- [x] a\n\nb\n", "the in-place write still reaches the watcher")
+
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+        calls.removeAll()
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": false])
+        await settle()
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n\nb\n")
+        XCTAssertFalse(calls.contains("noticeQuickEdit"), "own write is not a disk change")
+
+        send(controller, ["kind": "blockEdit", "start": 2, "end": 3, "original": "b", "replacement": "c"])
+        await settle()
+        XCTAssertEqual(try String(contentsOf: tempDir.appendingPathComponent("linked.md"), encoding: .utf8),
+                       "- [ ] a\n\nc\n")
+        XCTAssertEqual(rerenders, before, "Quick Edit's own write")
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_shorteningSaveToHardLinkedFileTruncatesWithoutNotice() async throws {
+        let (controller, file) = try await makeController("a\n\na long paragraph that the edit will shrink\n")
+        let other = tempDir.appendingPathComponent("linked.md")
+        try FileManager.default.linkItem(at: file, to: other)
+        await settle()
+        send(controller, ["kind": "ready"])
+        var calls: [String] = []
+        controller.onJSCall = { fn, _ in calls.append(fn) }
+        let before = rerenders
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+
+        send(controller, ["kind": "blockEdit", "start": 2, "end": 3,
+                          "original": "a long paragraph that the edit will shrink", "replacement": "s"])
+        await settle()
+
+        XCTAssertEqual(try Data(contentsOf: file), Data("a\n\ns\n".utf8))
+        XCTAssertEqual(try Data(contentsOf: other), Data("a\n\ns\n".utf8))
+        XCTAssertFalse(calls.contains("noticeQuickEdit"))
+        XCTAssertEqual(rerenders, before)
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_repeatedOwnTogglesDuringEditRaiseNoDiskNotice() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n- [ ] b\n\nc\n")
+        send(controller, ["kind": "ready"])
+        var calls: [String] = []
+        controller.onJSCall = { fn, _ in calls.append(fn) }
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        await settle()
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": false])
+        await settle()
+        send(controller, ["kind": "taskToggle", "line": 1, "checked": true])
+        await settle()
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n- [x] b\n\nc\n")
+        XCTAssertFalse(calls.contains("noticeQuickEdit"))
+        withExtendedLifetime(controller) {}
+    }
+
+    /// An outside save landing right on top of Markee's own write must not
+    /// hide behind it.
+    func test_outsideChangeRightAfterOwnToggleDuringEditRaisesNotice() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n")
+        send(controller, ["kind": "ready"])
+        var calls: [String] = []
+        controller.onJSCall = { fn, _ in calls.append(fn) }
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        try Data("outside\n".utf8).write(to: file, options: .atomic)
+        await settle()
+
+        XCTAssertTrue(calls.contains("noticeQuickEdit"))
+        withExtendedLifetime(controller) {}
+    }
+
+    /// The page flips the box before Markee's own write re-renders it, so a
+    /// quick second click on the same task must still write.
+    func test_rapidDoubleToggleWritesBoth() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n")
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": false])
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n")
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [x] a\n")
+        withExtendedLifetime(controller) {}
+    }
+
     /// A write Markee made in one document can't excuse an outside change to
     /// the next one from the "re-renders watched" count.
     func test_navigateForgetsTheLastSelfWrite() async throws {

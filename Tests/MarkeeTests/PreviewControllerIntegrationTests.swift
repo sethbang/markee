@@ -382,6 +382,33 @@ final class PreviewControllerIntegrationTests: XCTestCase {
         XCTAssertTrue(controller.quickEdit.open)
     }
 
+    /// A real click on a now read-only file during an edit: the box flips back
+    /// in the page and the edit survives. (The chmod itself is an attrib event
+    /// the watcher reports, so the notice isn't asserted here.)
+    func test_readOnlyToggleDuringEditResetsTheBoxInPlace() async throws {
+        let file = tempDir.appendingPathComponent("toggle.md")
+        try Data("# T\n\nalpha beta.\n\n- [ ] t\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file, webRoot: webRoot)
+        await waitUntil { !controller.outline.isEmpty }
+
+        try await openQuickEdit(controller, "document.querySelector('#content p')", from: 0, to: 5)
+        try await setEditText(controller, "alpha dirty.")
+        deliverFocusedState(controller)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+
+        _ = try await js(controller, "document.querySelector('li.task-list-item input').click(); true")
+        await waitUntil { controller.errorBanner != nil }
+        try await Task.sleep(for: .milliseconds(200))
+
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: toggle.md is read-only.")
+        let checked = try await js(controller, "document.querySelector('li.task-list-item input').checked") as? Bool
+        XCTAssertEqual(checked, false)
+        let text = await editText(controller)
+        XCTAssertEqual(text, "alpha dirty.")
+        XCTAssertTrue(controller.quickEdit.open)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "# T\n\nalpha beta.\n\n- [ ] t\n")
+    }
+
     func test_unencodableSaveShowsEncodingNoticeAndStaysRetryable() async throws {
         let file = tempDir.appendingPathComponent("cp1252.md")
         let head = Data([0x23, 0x20, 0x63, 0x61, 0x66, 0xE9, 0x0A, 0x0A])
