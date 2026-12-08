@@ -6,6 +6,11 @@ All notable changes to Markee are documented here. Format roughly follows
 
 ## [Unreleased]
 
+### Security
+- Updated bundled markdown-it to 15.0.3, fixing two quadratic-time parsing
+  slowdowns a crafted document could trigger (GHSA-vfgh-jcmw-g37q,
+  GHSA-gfr2-rv44-r23c).
+
 ## [1.3.0] — 2026-10-30
 
 ### Added

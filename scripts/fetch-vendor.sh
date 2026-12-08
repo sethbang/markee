@@ -28,7 +28,7 @@ fetch() {
 }
 
 echo "Fetching markdown-it and plugins…"
-fetch "https://cdn.jsdelivr.net/npm/markdown-it@15.0.2/dist/browser/markdown-it.umd.min.js" \
+fetch "https://cdn.jsdelivr.net/npm/markdown-it@15.0.3/dist/browser/markdown-it.umd.min.js" \
     "$VENDOR/markdown-it/markdown-it.min.js"
 fetch "https://cdn.jsdelivr.net/npm/markdown-it-footnote@4.0.0/dist/markdown-it-footnote.min.js" \
     "$VENDOR/markdown-it/markdown-it-footnote.min.js"
