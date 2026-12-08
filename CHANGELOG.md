@@ -11,6 +11,24 @@ All notable changes to Markee are documented here. Format roughly follows
   slowdowns a crafted document could trigger (GHSA-vfgh-jcmw-g37q,
   GHSA-gfr2-rv44-r23c).
 
+### Fixed
+- Ticking a checkbox in a file with a stray old-Mac line ending (a lone CR)
+  no longer ticks the wrong box; the click is refused and the box snaps back.
+- Ticking a checkbox in a read-only file no longer rewrites it; the box
+  snaps back with a "read-only" notice, as Quick Edit already did. While a
+  Quick Edit is open, a refused or failed tick no longer shows a false
+  "File changed on disk" notice.
+- Quick Edit is no longer offered for a file whose folder isn't writable,
+  where every save would fail. A hard-linked file, saved in place, still is.
+- Ticking a checkbox while a Quick Edit is open, after the file changed in
+  another editor, no longer ticks a different task that moved into its place;
+  the click is refused with the "File changed on disk" notice.
+- Ticking a checkbox while a Quick Edit is open no longer shows a false
+  "File changed on disk" notice; only changes from other apps raise it.
+- Ticking a checkbox or saving a Quick Edit no longer strips the file's
+  Finder tags and other extended attributes, and no longer splits a
+  hard-linked file from its other links.
+
 ## [1.3.0] — 2026-10-30
 
 ### Added

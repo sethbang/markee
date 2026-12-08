@@ -297,7 +297,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
             guard let self else { return }
             let ownWrite = self.consumeSelfWrite()
             if self.quickEdit.open {
-                self.noticeDiskChangeDuringEdit()
+                if !ownWrite { self.noticeDiskChangeDuringEdit() }
                 return
             }
             if !ownWrite { UsageTracker.shared.recordRerender() }
@@ -306,7 +306,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     }
 
     /// Bytes Markee itself last wrote (task toggle, Quick Edit save): the
-    /// watcher event they cause re-renders but isn't a "re-render watched".
+    /// watcher event they cause re-renders but isn't a "re-render watched",
+    /// and raises no "disk changed" notice during an open edit.
     private var lastSelfWrite: Data?
 
     /// Whether the file still holds exactly the bytes Markee last wrote.
@@ -632,30 +633,74 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     }
 
     /// Flip a single `[ ]`/`[x]` bracket on the given 0-indexed line in the file.
-    /// Re-reads the file first and bails if the line no longer looks like a task
-    /// item (it drifted between click and write) — the only protection against
-    /// clobbering a concurrent edit in another editor. Any bail re-renders from
-    /// disk so the checkbox the click already flipped snaps back to the truth;
-    /// while a Quick Edit is open it only raises the page's notice, and closing
-    /// the edit re-renders.
+    /// Re-reads the file first and bails unless the line is still a task item
+    /// identical (mark aside) to that line of `lastGoodSource`, the text last
+    /// sent to the page (its `data-line`s come from it, give or take one
+    /// render in flight) — the only protection against clobbering a
+    /// concurrent edit in another editor, and the one that matters while a
+    /// Quick Edit pauses re-renders and leaves those lines stale. A drift bail
+    /// re-renders from disk so the checkbox the click already flipped snaps
+    /// back; while a Quick Edit is open it only raises the page's notice, and
+    /// closing the edit re-renders. Refusals where nothing on disk changed
+    /// (permissions, encoding, a failed write) never raise that notice.
     private func toggleTask(atLine line: Int, checked: Bool) {
         defer { refreshCanQuickEdit() }
-        // Write through symlinks: an atomic write to the link itself would
-        // replace it with a regular file and leave the real target unchanged.
+        let rendered = lastGoodSource
+        switch writeBack({ TaskToggle.toggledText($0, matching: rendered, line: line, checked: checked) }) {
+        case .ok:
+            if checked { UsageTracker.shared.recordBoxChecked() }
+        case .drifted:
+            reloadUnlessEditing(reason: "task-toggle-bail")
+        case .encoding:
+            undoTaskClick(line: line, checked: checked, reason: "task-toggle-encoding")
+        case .readOnly:
+            undoTaskClick(line: line, checked: checked, reason: "task-toggle-read-only")
+            errorBanner = "Can't toggle task: \(fileURL.lastPathComponent) is read-only."
+        case .failed(let error):
+            undoTaskClick(line: line, checked: checked, reason: "task-toggle-failed")
+            errorBanner = "Failed to toggle task: \(error.localizedDescription)"
+        }
+    }
+
+    /// Snap a refused click's checkbox back. With an edit open a re-render
+    /// would take the edit with it, so only the box with the `data-line` the
+    /// click posted is reset.
+    private func undoTaskClick(line: Int, checked: Bool, reason: String) {
+        if quickEdit.open {
+            callJS("setTaskChecked", line, !checked)
+        } else {
+            loadFromDisk(reason: reason)
+        }
+    }
+
+    private enum WriteBackOutcome {
+        case ok, drifted, readOnly, encoding
+        case failed(Error)
+    }
+
+    /// The one write path into the user's file (task toggle, Quick Edit save):
+    /// re-checks writability, re-reads, applies `transform` (nil = the text
+    /// drifted), re-encodes in the detected encoding/BOM and writes through
+    /// symlinks, keeping xattrs, mode and hard links. `beforeWrite` runs only once the write is certain to
+    /// be attempted.
+    private func writeBack(beforeWrite: () -> Void = {},
+                           _ transform: (String) -> String?) -> WriteBackOutcome {
+        // Replacing the file would succeed even for a read-only file in a
+        // writable folder, so permissions are re-checked rather than left to the write.
+        guard isFileWritable else { return .readOnly }
+        // Write through symlinks: replacing the link itself would turn it
+        // into a regular file and leave the real target unchanged.
         let target = fileURL.resolvingSymlinksInPath()
         do {
             let decoded = try readDecodedFile(at: target)
-            guard let newText = TaskToggle.toggledText(decoded.text, line: line, checked: checked),
-                  let data = decoded.encode(newText) else {
-                reloadUnlessEditing(reason: "task-toggle-bail")
-                return
-            }
-            try data.write(to: target, options: .atomic)
+            guard let newText = transform(decoded.text) else { return .drifted }
+            guard let data = decoded.encode(newText) else { return .encoding }
+            beforeWrite()
+            try writeFile(data, target)
             lastSelfWrite = data
-            if checked { UsageTracker.shared.recordBoxChecked() }
+            return .ok
         } catch {
-            reloadUnlessEditing(reason: "task-toggle-failed")
-            self.errorBanner = "Failed to toggle task: \(error.localizedDescription)"
+            return .failed(error)
         }
     }
 
@@ -832,6 +877,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     var quickEditMenuEnabled: Bool { canQuickEdit || quickEdit.open }
     /// Tests only: observes every `callJS`.
     var onJSCall: ((String, [Any]) -> Void)?
+    /// Tests only: the write primitive behind `writeBack`.
+    var writeFile: (Data, URL) throws -> Void = writePreservingMetadata
     private(set) var lastContextBlock: QuickEditContextBlock?
     /// Every open window's controller, for the quit check. Weak: no removal.
     static let live = NSHashTable<PreviewController>.weakObjects()
@@ -890,13 +937,18 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
 
     private var quickEditNoticedDiskChange = false
 
-    /// Writable on disk, and not the read-only bundled support doc (opened from
-    /// the signed app bundle, which the `readOnly` payload flag doesn't cover).
+    /// Writable on disk (file, and its folder unless hard linked), and not the
+    /// read-only bundled support doc (opened from the signed app bundle,
+    /// which the `readOnly` payload flag doesn't cover).
     var isFileWritable: Bool {
         let target = fileURL.resolvingSymlinksInPath()
         let bundlePath = appBundleURL.resolvingSymlinksInPath().path
         guard !target.path.hasPrefix(bundlePath == "/" ? "/" : bundlePath + "/") else { return false }
-        return FileManager.default.isWritableFile(atPath: target.path)
+        // Unless the file is rewritten in place, the write swaps in a file
+        // made beside it, so the folder must be writable too.
+        let fm = FileManager.default
+        return fm.isWritableFile(atPath: target.path)
+            && (rewritesInPlace(target) || fm.isWritableFile(atPath: target.deletingLastPathComponent().path))
     }
 
     private let appBundleURL: URL
@@ -940,38 +992,30 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     /// "write" (read/write failed); the last two leave the edit retryable.
     private func saveBlockEdit(start: Int, end: Int, original: String, replacement: String) {
         defer { refreshCanQuickEdit() }
-        // An atomic write would replace even a read-only file in a writable
-        // folder, so permissions are re-checked rather than left to the write.
-        guard isFileWritable else {
-            callJS("resolveQuickEdit", ["ok": false, "reason": "write"])
-            errorBanner = "Can't save: \(fileURL.lastPathComponent) is read-only."
-            return
-        }
-        let target = fileURL.resolvingSymlinksInPath()
         let previous = quickEdit
-        do {
-            let decoded = try readDecodedFile(at: target)
-            guard let newText = BlockEdit.replacing(decoded.text, start: start, end: end,
-                                                    expected: original, with: replacement) else {
-                callJS("resolveQuickEdit", ["ok": false, "reason": "conflict"])
-                return
-            }
-            guard let data = decoded.encode(newText) else {
-                callJS("resolveQuickEdit", ["ok": false, "reason": "encoding"])
-                return
-            }
+        let outcome = writeBack(beforeWrite: {
             // Cleared before the write so the watcher's event for our own write
             // is an ordinary re-render, not an outside change during the edit.
             quickEdit = QuickEditState()
-            try data.write(to: target, options: .atomic)
-            lastSelfWrite = data
+        }, {
+            BlockEdit.replacing($0, start: start, end: end, expected: original, with: replacement)
+        })
+        switch outcome {
+        case .ok:
             callJS("resolveQuickEdit", ["ok": true])
             loadFromDisk(reason: "quick-edit")
-        } catch {
+        case .drifted:
+            callJS("resolveQuickEdit", ["ok": false, "reason": "conflict"])
+        case .encoding:
+            callJS("resolveQuickEdit", ["ok": false, "reason": "encoding"])
+        case .readOnly:
+            callJS("resolveQuickEdit", ["ok": false, "reason": "write"])
+            errorBanner = "Can't save: \(fileURL.lastPathComponent) is read-only."
+        case .failed(let error):
             // The page keeps the edit open, and won't re-post open:true.
             quickEdit = previous
             callJS("resolveQuickEdit", ["ok": false, "reason": "write"])
-            self.errorBanner = "Failed to save edit: \(error.localizedDescription)"
+            errorBanner = "Failed to save edit: \(error.localizedDescription)"
         }
     }
 

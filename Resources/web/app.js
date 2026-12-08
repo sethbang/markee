@@ -123,6 +123,17 @@
         post("taskToggle", { line, checked: !!cb.checked });
     }
 
+    // Swift refused a toggle without re-rendering (a Quick Edit is open).
+    function setTaskChecked(line, checked) {
+        const items = document.querySelectorAll("#content li.task-list-item[data-line]");
+        for (const li of items) {
+            if (parseInt(li.dataset.line, 10) !== line) continue;
+            const cb = li.querySelector('input[type="checkbox"]');
+            if (cb) cb.checked = !!checked;
+            return;
+        }
+    }
+
     // Post-render DOM pass for screen-only affordances (copy buttons, language
     // badges, heading anchors). Every injected element carries `markee-chrome`
     // so it is stripped from Export HTML and hidden in Print/PDF. Skipped in
@@ -836,6 +847,7 @@ ${cssParts.join("\n\n")}
         find,
         clearFind,
         setEditStandIn,
+        setTaskChecked,
         isReadOnly: () => isReadOnly
     };
 

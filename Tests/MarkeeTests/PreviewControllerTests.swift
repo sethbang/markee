@@ -103,12 +103,91 @@ final class PreviewControllerTests: XCTestCase {
         XCTAssertNil(bomController.errorBanner)
     }
 
+    private func setXattr(_ path: String, _ name: String, _ value: Data) {
+        _ = value.withUnsafeBytes { setxattr(path, name, $0.baseAddress, value.count, 0, 0) }
+    }
+
+    private func xattr(_ path: String, _ name: String) -> Data? {
+        let len = getxattr(path, name, nil, 0, 0, 0)
+        guard len >= 0 else { return nil }
+        var data = Data(count: len)
+        _ = data.withUnsafeMutableBytes { getxattr(path, name, $0.baseAddress, len, 0, 0) }
+        return data
+    }
+
+    func test_taskToggle_keepsXattrsFinderTagsAndMode() throws {
+        let file = tempDir.appendingPathComponent("tagged.md")
+        try "- [ ] a\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: file.path)
+        let tags = try PropertyListSerialization.data(fromPropertyList: ["Red\n6"], format: .binary, options: 0)
+        setXattr(file.path, "com.apple.metadata:_kMDItemUserTags", tags)
+        setXattr(file.path, "com.example.markee", Data("kept".utf8))
+        let controller = PreviewController(fileURL: file)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [x] a\n")
+        XCTAssertEqual(xattr(file.path, "com.apple.metadata:_kMDItemUserTags"), tags, "Finder tags")
+        XCTAssertEqual(xattr(file.path, "com.example.markee"), Data("kept".utf8), "custom xattr")
+        let perms = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        XCTAssertEqual(perms, 0o640)
+        XCTAssertNil(controller.errorBanner)
+    }
+
+    func test_taskToggle_keepsHardLinksInSync() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        let other = tempDir.appendingPathComponent("linked.md")
+        try "- [ ] a\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.linkItem(at: file, to: other)
+        let inode = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? Int
+        let controller = PreviewController(fileURL: file)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: other, encoding: .utf8), "- [x] a\n", "the other link sees the write")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual(attrs[.systemFileNumber] as? Int, inode)
+        XCTAssertEqual(attrs[.referenceCount] as? Int, 2)
+        XCTAssertNil(controller.errorBanner)
+    }
+
     func test_taskToggle_driftedLineLeavesFileUntouched() throws {
         let file = tempDir.appendingPathComponent("doc.md")
         try "# moved\n- [ ] a\n".write(to: file, atomically: true, encoding: .utf8)
         let controller = PreviewController(fileURL: file)
         toggle(controller, line: 0, checked: true)
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "# moved\n- [ ] a\n")
+    }
+
+    /// An atomic write renames a temp file over the original, so a 0444 file
+    /// in a writable folder would be silently replaced without a re-check.
+    func test_taskToggle_refusesReadOnlyFileInWritableFolder() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "- [ ] a\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+        let controller = PreviewController(fileURL: file)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n")
+        let perms = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        XCTAssertEqual(perms, 0o444)
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: doc.md is read-only.")
+    }
+
+    func test_taskToggle_refusesFileInUnwritableFolder() throws {
+        let dir = tempDir.appendingPathComponent("locked")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("doc.md")
+        try "- [ ] a\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+        let controller = PreviewController(fileURL: file)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n")
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: doc.md is read-only.")
     }
 
     func test_setWorkspaceRoot_rejectsFolderNotContainingDocument() throws {
@@ -473,6 +552,23 @@ final class PreviewControllerTests: XCTestCase {
         XCTAssertFalse(PreviewController(fileURL: file).canQuickEdit)
     }
 
+    /// An atomic save needs to create its temp file in the folder, so a
+    /// writable file in a 0555 folder can never be saved.
+    func test_canQuickEditFalseWhenFolderUnwritable() throws {
+        let dir = tempDir.appendingPathComponent("locked")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("doc.md")
+        try "a\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+
+        let controller = PreviewController(fileURL: file)
+
+        XCTAssertFalse(controller.isFileWritable)
+        XCTAssertFalse(controller.canQuickEdit)
+        XCTAssertFalse(controller.quickEditMenuEnabled)
+    }
+
     /// The bundled support doc is writable on disk in a dev build but lives in
     /// the signed app bundle.
     func test_canQuickEditFalseInsideBundle() throws {
@@ -612,6 +708,156 @@ final class PreviewControllerTests: XCTestCase {
 
         XCTAssertEqual(renderedSources(calls()), ["# B\n", "# B\n"])
         XCTAssertEqual(calls().filter { $0.0 == "cancelQuickEdit" }.count, 2)
+    }
+
+    private struct WriteFailure: Error, LocalizedError {
+        var errorDescription: String? { "disk full" }
+    }
+
+    /// A write that fails after the edit was cleared for it must restore the
+    /// edit, or every retry from the still-open page would be ignored.
+    func test_failedSaveKeepsTheEditOpenAndRetryable() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try Data("a\n\nb\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file)
+        let calls = recordJS(controller)
+        openEdit(controller)
+        controller.writeFile = { _, _ in throw WriteFailure() }
+
+        blockEdit(controller, 2, 3, "b", "z")
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "a\n\nb\n")
+        let resolves = calls().filter { $0.0 == "resolveQuickEdit" }
+        XCTAssertEqual((resolves.last?.1.first as? [String: Any])?["reason"] as? String, "write")
+        XCTAssertTrue(controller.quickEdit.open)
+        XCTAssertEqual(controller.errorBanner, "Failed to save edit: disk full")
+
+        controller.writeFile = writePreservingMetadata
+        blockEdit(controller, 2, 3, "b", "z")
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "a\n\nz\n")
+    }
+
+    func test_failedTaskToggleShowsTheFailure() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try Data("- [ ] a\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file)
+        controller.writeFile = { _, _ in throw WriteFailure() }
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n")
+        XCTAssertEqual(controller.errorBanner, "Failed to toggle task: disk full")
+    }
+
+    /// Nothing on disk changed, so an open edit gets no "File changed on disk"
+    /// notice (the banner explains); the clicked box is flipped back instead.
+    func test_toggleRefusedForPermissionsDuringEditRaisesNoDiskNotice() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try Data("- [ ] a\n\nb\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file)
+        send(controller, ["kind": "ready"])
+        let calls = recordJS(controller)
+        openEdit(controller)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n\nb\n")
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: doc.md is read-only.")
+        XCTAssertFalse(calls().contains { $0.0 == "noticeQuickEdit" })
+        XCTAssertFalse(calls().contains { $0.0 == "render" }, "a re-render would take the open edit with it")
+        let unflip = calls().first { $0.0 == "setTaskChecked" }
+        XCTAssertEqual(unflip?.1.first as? Int, 0)
+        XCTAssertEqual(unflip?.1.last as? Bool, false)
+    }
+
+    func test_toggleWriteFailureDuringEditRaisesNoDiskNotice() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try Data("- [x] a\n\nb\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file)
+        send(controller, ["kind": "ready"])
+        let calls = recordJS(controller)
+        openEdit(controller)
+        controller.writeFile = { _, _ in throw WriteFailure() }
+
+        toggle(controller, line: 0, checked: false)
+
+        XCTAssertEqual(controller.errorBanner, "Failed to toggle task: disk full")
+        XCTAssertFalse(calls().contains { $0.0 == "noticeQuickEdit" })
+        XCTAssertFalse(calls().contains { $0.0 == "render" })
+        let unflip = calls().first { $0.0 == "setTaskChecked" }
+        XCTAssertEqual(unflip?.1.last as? Bool, true)
+    }
+
+    func test_toggleRefusedForPermissionsReRendersWithoutAnEdit() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try Data("- [ ] a\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file)
+        send(controller, ["kind": "ready"])
+        let calls = recordJS(controller)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(renderedSources(calls()), ["- [ ] a\n"])
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: doc.md is read-only.")
+    }
+
+    /// A hard-linked file is rewritten in place, which needs no folder write.
+    func test_hardLinkedFileInUnwritableFolderStaysWritable() throws {
+        let dir = tempDir.appendingPathComponent("locked")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("doc.md")
+        try Data("- [ ] a\n".utf8).write(to: file)
+        try FileManager.default.linkItem(at: file, to: tempDir.appendingPathComponent("other.md"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+        let controller = PreviewController(fileURL: file)
+
+        XCTAssertTrue(controller.isFileWritable)
+        XCTAssertTrue(controller.canQuickEdit)
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: tempDir.appendingPathComponent("other.md"), encoding: .utf8),
+                       "- [x] a\n")
+        XCTAssertNil(controller.errorBanner)
+    }
+
+    /// The write lands next to the symlink's target, so that folder decides.
+    func test_symlinkIntoUnwritableFolderIsRefused() throws {
+        let dir = tempDir.appendingPathComponent("locked")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let real = dir.appendingPathComponent("doc.md")
+        try Data("- [ ] a\n".utf8).write(to: real)
+        let link = tempDir.appendingPathComponent("link.md")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+        let controller = PreviewController(fileURL: link)
+
+        XCTAssertFalse(controller.isFileWritable)
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: real, encoding: .utf8), "- [ ] a\n")
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: link.md is read-only.")
+    }
+
+    /// And the converse: a link in a locked folder to a file in a writable one.
+    func test_symlinkFromUnwritableFolderIsWritable() throws {
+        let dir = tempDir.appendingPathComponent("locked")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let real = tempDir.appendingPathComponent("doc.md")
+        try Data("- [ ] a\n".utf8).write(to: real)
+        let link = dir.appendingPathComponent("link.md")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
+        let controller = PreviewController(fileURL: link)
+
+        XCTAssertTrue(controller.isFileWritable)
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(try String(contentsOf: real, encoding: .utf8), "- [x] a\n")
     }
 }
 
