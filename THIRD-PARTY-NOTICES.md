@@ -6,7 +6,7 @@ license, reproduced below. Markee itself is MIT-licensed (see `LICENSE`).
 
 ---
 
-## markdown-it 15.0.2
+## markdown-it 15.0.3
 
 Source: https://github.com/markdown-it/markdown-it
 License: MIT
