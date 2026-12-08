@@ -205,8 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// of them cancels the quit.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            PreviewController.live.allObjects.allSatisfy { $0.confirmDiscardQuickEdit() }
-                ? .terminateNow : .terminateCancel
+            PreviewController.confirmDiscardAllQuickEdits() ? .terminateNow : .terminateCancel
         }
     }
 

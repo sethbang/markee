@@ -38,6 +38,24 @@ final class PreviewControllerIntegrationTests: XCTestCase {
         try await c.webView.evaluateJavaScript(script)
     }
 
+    /// A document's meta refresh must not reload the template: with the
+    /// `ready` recovery re-rendering the same document, it re-armed itself
+    /// and re-rendered dozens of times a second.
+    func test_metaRefreshDoesNotLoopRenders() async throws {
+        let file = tempDir.appendingPathComponent("refresh.md")
+        try Data("# R\n\n<meta http-equiv=\"refresh\" content=\"0\">\n\ntext\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file, webRoot: webRoot)
+        var renders = 0
+        controller.onJSCall = { fn, _ in if fn == "render" { renders += 1 } }
+        await waitUntil { !controller.outline.isEmpty }
+        try await Task.sleep(for: .seconds(3))
+        let settled = renders
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertEqual(renders, settled, "renders keep coming: reload loop")
+        XCTAssertLessThan(renders, 10, "the loop ran ~50 renders a second")
+        XCTAssertFalse(controller.outline.isEmpty, "the preview still shows the document")
+    }
+
     func test_realBridgeTaskWriteBackAndFootnoteLink() async throws {
         let file = tempDir.appendingPathComponent("doc.md")
         let source = "---\r\ntags:\r\n  - [ ] yaml, not a task\r\n---\r\n# Title\r\n\r\n"
@@ -267,6 +285,78 @@ final class PreviewControllerIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(content?.contains("appended line"), true)
         XCTAssertFalse(controller.quickEdit.open)
+    }
+
+    private func pressEsc(_ c: PreviewController, repeat isRepeat: Bool = false) async throws {
+        _ = try await js(c, """
+            document.querySelector('.markee-quickedit textarea').dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true,
+                                               repeat: \(isRepeat) })); true
+            """)
+    }
+
+    func test_escOnDirtyEditAsksBeforeDiscarding() async throws {
+        let file = tempDir.appendingPathComponent("esc.md")
+        try Data("# T\n\nalpha beta.\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file, webRoot: webRoot)
+        await waitUntil { !controller.outline.isEmpty }
+
+        try await openQuickEdit(controller, "document.querySelector('#content p')", from: 0, to: 5)
+        _ = try await js(controller, """
+            (() => { const t = document.querySelector('.markee-quickedit textarea');
+                     t.value = 'rewritten.'; t.dispatchEvent(new Event('input')); return true; })()
+            """)
+        await waitUntil(5) { controller.quickEdit.dirty }
+        try Data("# T\n\nalpha beta.\n\nappended line\n".utf8).write(to: file)
+        _ = await waitForNotice(controller, "File changed on disk")
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return false }
+
+        try await pressEsc(controller, repeat: true)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(asked, 0, "a held Esc never asks")
+        let openAfterHeld = await editorOpen(controller)
+        XCTAssertTrue(openAfterHeld)
+
+        try await pressEsc(controller)
+        await waitUntil(5) { asked > 0 }
+
+        XCTAssertEqual(asked, 1)
+        let stillOpen = await editorOpen(controller)
+        XCTAssertTrue(stillOpen)
+        let kept = await editText(controller)
+        XCTAssertEqual(kept, "rewritten.")
+
+        controller.discardPrompt = { asked += 1; return true }
+        try await pressEsc(controller)
+        var content: String?
+        for _ in 0..<100 where content?.contains("appended line") != true {
+            try await Task.sleep(for: .milliseconds(50))
+            content = try await js(controller, "document.querySelector('#content').textContent") as? String
+        }
+        XCTAssertEqual(asked, 2)
+        XCTAssertEqual(content?.contains("appended line"), true)
+        let open = await editorOpen(controller)
+        XCTAssertFalse(open)
+        XCTAssertFalse(controller.quickEdit.open)
+    }
+
+    func test_escOnCleanEditClosesWithoutAsking() async throws {
+        let file = tempDir.appendingPathComponent("esc-clean.md")
+        try Data("# T\n\nalpha beta.\n".utf8).write(to: file)
+        let controller = PreviewController(fileURL: file, webRoot: webRoot)
+        await waitUntil { !controller.outline.isEmpty }
+
+        try await openQuickEdit(controller, "document.querySelector('#content p')", from: 0, to: 5)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return true }
+
+        try await pressEsc(controller)
+        await waitUntil(5) { !controller.quickEdit.open }
+
+        XCTAssertEqual(asked, 0)
+        let open = await editorOpen(controller)
+        XCTAssertFalse(open)
     }
 
     func test_looseListItemEditsWholeItem() async throws {
@@ -743,4 +833,5 @@ final class PreviewControllerIntegrationTests: XCTestCase {
 /// the window (and, through the responder chain, the web view) inherits.
 private final class ReadOnlyDocument: NSDocument {
     override func read(from data: Data, ofType typeName: String) throws {}
+
 }

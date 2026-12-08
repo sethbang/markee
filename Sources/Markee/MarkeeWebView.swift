@@ -39,6 +39,16 @@ final class MarkeeWebView: WKWebView {
     static let droppedIdentifiers: Set<String> = [
         "WKMenuItemIdentifierCopyLinkWithHighlight", // always disabled for a local file
         "WKMenuItemIdentifierSpeechMenu",
+        // Reload swaps in a fresh template: blank preview, open Quick Edit orphaned.
+        "WKMenuItemIdentifierReload",
+        // No WKUIDelegate or download delegate, so these do nothing.
+        "WKMenuItemIdentifierOpenLinkInNewWindow",
+        "WKMenuItemIdentifierOpenImageInNewWindow",
+        "WKMenuItemIdentifierOpenFrameInNewWindow",
+        "WKMenuItemIdentifierOpenMediaInNewWindow",
+        "WKMenuItemIdentifierDownloadLinkedFile",
+        "WKMenuItemIdentifierDownloadImage",
+        "WKMenuItemIdentifierDownloadMedia",
     ]
 
     /// Reshapes WebKit's menu: Quick Edit first, Copy As right under Copy

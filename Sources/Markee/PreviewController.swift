@@ -80,8 +80,11 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     ///     the xctest host bundle has none).
     ///   - appBundleURL: the bundle whose files are never Quick-Editable
     ///     (tests only; the xctest host isn't the app).
-    init(fileURL: URL, webRoot: URL? = nil, appBundleURL: URL = Bundle.main.bundleURL) {
+    ///   - suddenTermination: tests only; observes the disable/enable calls.
+    init(fileURL: URL, webRoot: URL? = nil, appBundleURL: URL = Bundle.main.bundleURL,
+         suddenTermination: SuddenTerminationGuard = SuddenTerminationGuard()) {
         self.fileURL = fileURL
+        self.suddenTermination = suddenTermination
         self.bundleHandler = webRoot.map(BundleSchemeHandler.init(webRoot:)) ?? BundleSchemeHandler()
         self.workspace = WorkspaceModel(documentURL: fileURL)
         self.docHandler = DocSchemeHandler(docRoot: workspace.root)
@@ -282,8 +285,15 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         components.host = "app"
         components.path = "/template.html"
         guard let url = components.url else { return }
+        expectsTemplateLoad = true
         webView.load(URLRequest(url: url))
     }
+
+    /// Set only by `loadTemplate`. Any other main-frame load of the template
+    /// (a document's `<meta http-equiv=refresh>`, `location.reload()`) would
+    /// wipe the page and, via the `ready` recovery, re-render the same
+    /// document and re-arm itself.
+    private var expectsTemplateLoad = false
 
     // MARK: - File watching
 
@@ -589,6 +599,12 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     private func handle(_ message: BridgeMessage) {
         switch message {
         case .ready:
+            if templateLoaded {
+                // Something reloaded the template behind our back: the fresh
+                // page is blank and holds no edit (it never posts editState).
+                quickEdit = QuickEditState()
+                pendingRender = sourceForFreshPage()
+            }
             templateLoaded = true
             if let pending = pendingRender {
                 pendingRender = nil
@@ -629,6 +645,9 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
             updateQuickEditState(QuickEditState(open: open, dirty: dirty, focused: focused))
         case .contextBlock(let label, let editable, let line):
             lastContextBlock = QuickEditContextBlock(label: label, editable: editable, line: line)
+        case .discardRequest:
+            guard quickEdit.open else { return }
+            discardQuickEditOnEscape()
         }
     }
 
@@ -640,8 +659,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     /// concurrent edit in another editor, and the one that matters while a
     /// Quick Edit pauses re-renders and leaves those lines stale. A drift bail
     /// re-renders from disk so the checkbox the click already flipped snaps
-    /// back; while a Quick Edit is open it only raises the page's notice, and
-    /// closing the edit re-renders. Refusals where nothing on disk changed
+    /// back; while a Quick Edit is open only that box is reset and the page's
+    /// notice raised, and closing the edit re-renders. Refusals where nothing on disk changed
     /// (permissions, encoding, a failed write) never raise that notice.
     private func toggleTask(atLine line: Int, checked: Bool) {
         defer { refreshCanQuickEdit() }
@@ -650,7 +669,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         case .ok:
             if checked { UsageTracker.shared.recordBoxChecked() }
         case .drifted:
-            reloadUnlessEditing(reason: "task-toggle-bail")
+            if quickEdit.open { noticeDiskChangeDuringEdit() }
+            undoTaskClick(line: line, checked: checked, reason: "task-toggle-bail")
         case .encoding:
             undoTaskClick(line: line, checked: checked, reason: "task-toggle-encoding")
         case .readOnly:
@@ -704,16 +724,6 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         }
     }
 
-    /// A re-render rebuilds #content and would take an open Quick Edit (and
-    /// its unsaved text) with it; while one is open, flag the page instead.
-    private func reloadUnlessEditing(reason: String) {
-        if quickEdit.open {
-            noticeDiskChangeDuringEdit()
-        } else {
-            loadFromDisk(reason: reason)
-        }
-    }
-
     // MARK: - WKNavigationDelegate
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -726,6 +736,12 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
             isLinkActivated: navigationAction.navigationType == .linkActivated)
         switch decision {
         case .allow:
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            if isMainFrame, NavigationPolicy.isTemplate(url), !expectsTemplateLoad,
+               !NavigationPolicy.isSameDocument(url, webView.url) {
+                break
+            }
+            if isMainFrame { expectsTemplateLoad = false }
             decisionHandler(.allow); return
         case .cancel:
             break
@@ -774,6 +790,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         recentContentCrashes = recentContentCrashes.filter { now.timeIntervalSince($0) < 60 } + [now]
         guard recentContentCrashes.count <= Self.maxContentCrashesPerMinute else {
             templateLoaded = false        // page is dead; ⌘R rebuilds it
+            quickEdit = QuickEditState()  // its text died with the page
             errorBanner = "The preview keeps crashing on \(fileURL.lastPathComponent). Press ⌘R to try again."
             return
         }
@@ -786,15 +803,18 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         templateLoaded = false
         // The fresh page has no edit and never posts editState open:false.
         quickEdit = QuickEditState()
-        // The file may have changed while the page was dead (the watcher's
-        // renders went nowhere), so the rebuilt page shows what's on disk now.
+        pendingRender = sourceForFreshPage()
+        loadTemplate()
+    }
+
+    /// The file may have changed while the old page was dead or paused (the
+    /// watcher's renders went nowhere), so a fresh page shows what's on disk now.
+    private func sourceForFreshPage() -> String? {
         if let fresh = readCurrentFile() {
             lastGoodSource = fresh
-            pendingRender = fresh
-        } else if !lastGoodSource.isEmpty {
-            pendingRender = lastGoodSource
+            return fresh
         }
-        loadTemplate()
+        return lastGoodSource.isEmpty ? nil : lastGoodSource
     }
 
     // MARK: - In-window navigation
@@ -870,7 +890,10 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
 
     // MARK: - Quick Edit
 
-    @Published private(set) var quickEdit = QuickEditState()
+    @Published private(set) var quickEdit = QuickEditState() {
+        didSet { suddenTermination.setHeld(quickEdit.needsDiscardConfirmation) }
+    }
+    private let suddenTermination: SuddenTerminationGuard
     @Published private(set) var canQuickEdit = false
     /// The main-menu item (⌘↩'s only route) stays enabled while an edit is
     /// open, so one refused for permissions can still be saved once fixed.
@@ -882,7 +905,14 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     private(set) var lastContextBlock: QuickEditContextBlock?
     /// Every open window's controller, for the quit check. Weak: no removal.
     static let live = NSHashTable<PreviewController>.weakObjects()
-    var discardPrompt: () -> Bool = PreviewController.runDiscardAlert
+    /// Tests only: replaces the discard alert.
+    var discardPrompt: (() -> Bool)?
+
+    /// One prompt per window with an unsaved Quick Edit; Keep Editing in any
+    /// of them stops at that window and returns false.
+    static func confirmDiscardAllQuickEdits() -> Bool {
+        live.allObjects.allSatisfy { $0.confirmDiscardQuickEdit() }
+    }
 
     /// Before leaving the document: true to proceed. Asks only when the open
     /// edit has unsaved changes; Discard closes it here so a nested guard on
@@ -898,8 +928,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
             }
             return true
         }
-        webView.window?.makeKeyAndOrderFront(nil)
-        guard discardPrompt() else { return false }
+        guard askToDiscard() else { return false }
         // Cleared first so the page's closing editState doesn't re-render on
         // top of the navigation or reload that follows.
         quickEdit = QuickEditState()
@@ -907,13 +936,70 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         return true
     }
 
-    private static func runDiscardAlert() -> Bool {
+    /// Esc in the editor: a clean edit closes at once; a dirty one asks first,
+    /// like close/navigate/quit, and Keep Editing hands the keyboard back.
+    /// Cleared before the page closes, so the reload here is the only one;
+    /// it brings in any disk change paused while the edit was open.
+    private func discardQuickEditOnEscape() {
+        if quickEdit.needsDiscardConfirmation, !askToDiscard() {
+            callJS("focusQuickEdit")
+            return
+        }
+        quickEdit = QuickEditState()
+        callJS("cancelQuickEdit")
+        loadFromDisk(reason: "quick-edit-discarded")
+    }
+
+    private func askToDiscard() -> Bool {
+        webView.window?.makeKeyAndOrderFront(nil)
+        if let discardPrompt { return discardPrompt() }
+        return Self.runDiscardAlert(fileName: fileURL.lastPathComponent)
+    }
+
+    static let discardResponse = NSApplication.ModalResponse.alertSecondButtonReturn
+
+    /// Keep Editing is the Return default; Discard is destructive and takes ⌘D.
+    static func makeDiscardAlert(fileName: String) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "Discard your unsaved edit?"
-        alert.addButton(withTitle: "Discard Changes")
+        alert.informativeText = "Your changes to \u{201C}\(fileName)\u{201D} haven\u{2019}t been saved and will be lost."
         alert.addButton(withTitle: "Keep Editing")
-        alert.buttons[1].keyEquivalent = "\u{1b}"
-        return alert.runModal() == .alertFirstButtonReturn
+        let discard = alert.addButton(withTitle: "Discard Changes")
+        discard.hasDestructiveAction = true
+        discard.keyEquivalent = "d"
+        discard.keyEquivalentModifierMask = .command
+        return alert
+    }
+
+    private static func runDiscardAlert(fileName: String) -> Bool {
+        let alert = makeDiscardAlert(fileName: fileName)
+        // A button takes one key equivalent and Return is Keep Editing's;
+        // NSAlert binds Esc only to a button titled "Cancel", so map it here.
+        let escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            switch DiscardAlertKey.decide(keyCode: event.keyCode, isARepeat: event.isARepeat,
+                                          inAlert: event.window === alert.window) {
+            case .passThrough: return event
+            case .swallow: return nil
+            case .stop(let response):
+                NSApp.stopModal(withCode: response)
+                return nil
+            }
+        }
+        defer { escape.map(NSEvent.removeMonitor) }
+        return alert.runModal() == discardResponse
+    }
+
+    enum DiscardAlertKey: Equatable {
+        case passThrough
+        case swallow
+        case stop(NSApplication.ModalResponse)
+
+        /// Esc means Keep Editing; the held Esc that raised the alert must
+        /// not dismiss it.
+        static func decide(keyCode: UInt16, isARepeat: Bool, inAlert: Bool) -> DiscardAlertKey {
+            guard keyCode == 53, inAlert else { return .passThrough }
+            return isARepeat ? .swallow : .stop(.alertFirstButtonReturn)
+        }
     }
 
     /// The block under the right-click, consumed by the menu it opened.

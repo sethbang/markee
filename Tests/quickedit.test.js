@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { syntaxSpans, mapSelection, blockInfo, sliceLines, hasLoneCR, skipBlankLines } = require("../Resources/web/quick-edit-core.js");
+const { syntaxSpans, mapSelection, blockInfo, sliceLines, hasLoneCR, skipBlankLines, escapeAction } = require("../Resources/web/quick-edit-core.js");
 
 test("spans concatenate back to source", () => {
     const samples = [
@@ -189,4 +189,14 @@ test("skipBlankLines keeps the line when only blanks follow or the source is unk
     assert.equal(skipBlankLines("a\n\n\n", 1), 1);
     assert.equal(skipBlankLines(null, 4), 4);
     assert.equal(skipBlankLines("a\n", 9), 9);
+});
+
+test("Esc closes a clean edit but asks Swift before dropping a dirty one", () => {
+    assert.equal(escapeAction({ dirty: false }, false), "close");
+    assert.equal(escapeAction({ dirty: true }, false), "confirm");
+});
+
+test("a held Esc never repeats the discard request", () => {
+    assert.equal(escapeAction({ dirty: true }, true), "ignore");
+    assert.equal(escapeAction({ dirty: false }, true), "close");
 });

@@ -382,6 +382,101 @@ final class PreviewControllerTests: XCTestCase {
         XCTAssertFalse(controller.quickEdit.open)
     }
 
+    // MARK: - Esc in a Quick Edit (discardRequest)
+
+    private func jsCalls(_ controller: PreviewController) -> () -> [String] {
+        var calls: [String] = []
+        controller.onJSCall = { name, _ in calls.append(name) }
+        return { calls }
+    }
+
+    func test_escOnDirtyEditAsksAndKeepRefocuses() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "# Hello\n".write(to: file, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: file)
+        makeDirty(controller)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return false }
+        let calls = jsCalls(controller)
+
+        send(controller, ["kind": "discardRequest"])
+
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(calls(), ["focusQuickEdit"])
+        XCTAssertTrue(controller.quickEdit.needsDiscardConfirmation)
+    }
+
+    func test_escOnDirtyEditDiscardsWhenConfirmed() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "# Hello\n".write(to: file, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: file)
+        makeDirty(controller)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return true }
+        let calls = jsCalls(controller)
+
+        send(controller, ["kind": "discardRequest"])
+
+        XCTAssertEqual(asked, 1)
+        XCTAssertTrue(calls().contains("cancelQuickEdit"))
+        XCTAssertFalse(controller.quickEdit.open)
+    }
+
+    func test_escOnCleanEditCancelsWithoutAsking() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "# Hello\n".write(to: file, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: file)
+        send(controller, ["kind": "editState", "open": true, "dirty": false, "focused": true])
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return false }
+        let calls = jsCalls(controller)
+
+        send(controller, ["kind": "discardRequest"])
+
+        XCTAssertEqual(asked, 0)
+        XCTAssertTrue(calls().contains("cancelQuickEdit"))
+        XCTAssertFalse(controller.quickEdit.open)
+    }
+
+    func test_discardRequestWithNoEditOpenIsIgnored() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "# Hello\n".write(to: file, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: file)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return true }
+        let calls = jsCalls(controller)
+
+        send(controller, ["kind": "discardRequest"])
+
+        XCTAssertEqual(asked, 0)
+        XCTAssertEqual(calls(), [])
+    }
+
+    func test_discardAlertDefaultsToKeepEditingAndNamesTheFile() {
+        let alert = PreviewController.makeDiscardAlert(fileName: "notes.md")
+
+        XCTAssertEqual(alert.buttons.first?.title, "Keep Editing")
+        XCTAssertEqual(alert.buttons.first?.keyEquivalent, "\r")
+        let discard = alert.buttons.first { $0.title == "Discard Changes" }
+        XCTAssertEqual(discard?.hasDestructiveAction, true)
+        XCTAssertNotEqual(discard?.keyEquivalent, "\r")
+        XCTAssertNotEqual(discard?.keyEquivalent, "\u{1b}")
+        XCTAssertEqual(discard?.tag, PreviewController.discardResponse.rawValue)
+        XCTAssertTrue(alert.informativeText.contains("notes.md"))
+    }
+
+    func test_discardAlertEscKeepsEditingAndIgnoresHeldEsc() {
+        typealias Key = PreviewController.DiscardAlertKey
+        let esc: UInt16 = 53
+        XCTAssertEqual(Key.decide(keyCode: esc, isARepeat: false, inAlert: true),
+                       .stop(.alertFirstButtonReturn))
+        XCTAssertNotEqual(Key.decide(keyCode: esc, isARepeat: false, inAlert: true),
+                          .stop(PreviewController.discardResponse))
+        XCTAssertEqual(Key.decide(keyCode: esc, isARepeat: true, inAlert: true), .swallow)
+        XCTAssertEqual(Key.decide(keyCode: esc, isARepeat: false, inAlert: false), .passThrough)
+        XCTAssertEqual(Key.decide(keyCode: 36, isARepeat: false, inAlert: true), .passThrough)
+    }
+
     func test_liveRegistryDoesNotRetain() throws {
         let file = tempDir.appendingPathComponent("doc.md")
         try "# Hello\n".write(to: file, atomically: true, encoding: .utf8)

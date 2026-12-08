@@ -296,5 +296,13 @@
         return line;
     }
 
-    return { syntaxSpans, mapSelection, blockInfo, sliceLines, hasLoneCR, skipBlankLines };
+    // Esc in the editor: "close" a clean edit, ask Swift to "confirm" before
+    // dropping a dirty one, and "ignore" key repeat so a held Esc can't queue
+    // a second prompt.
+    function escapeAction(edit, repeat) {
+        if (!edit.dirty) return "close";
+        return repeat ? "ignore" : "confirm";
+    }
+
+    return { syntaxSpans, mapSelection, blockInfo, sliceLines, hasLoneCR, skipBlankLines, escapeAction };
 });

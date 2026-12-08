@@ -2,7 +2,7 @@
 // Receives render({source, fileName, docBase, readOnly, wikiIndex, navigated, scrollTo})
 // from Swift. Posts back (kind) ready/outline/error/findResult/scrollSection/
 // docStats/copyText/taskToggle/navigate via webkit.messageHandlers.markee;
-// quick-edit.js adds blockEdit/editState/contextBlock.
+// quick-edit.js adds blockEdit/editState/contextBlock/discardRequest.
 
 (function () {
     "use strict";

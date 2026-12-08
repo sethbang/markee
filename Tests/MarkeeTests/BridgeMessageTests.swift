@@ -52,6 +52,10 @@ final class BridgeMessageTests: XCTestCase {
                        .editState(open: true, dirty: true, focused: true))
     }
 
+    func test_parsesDiscardRequest() {
+        XCTAssertEqual(BridgeMessage(body: ["kind": "discardRequest"]), .discardRequest)
+    }
+
     func test_parsesContextBlock() {
         XCTAssertEqual(BridgeMessage(body: ["kind": "contextBlock", "label": "Edit Paragraph", "editable": true, "line": 4]),
                        .contextBlock(label: "Edit Paragraph", editable: true, line: 4))

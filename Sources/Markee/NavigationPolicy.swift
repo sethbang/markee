@@ -24,6 +24,17 @@ enum NavigationPolicy {
         url.scheme == BundleSchemeHandler.scheme && url.host == "app" && url.path == "/template.html"
     }
 
+    /// A fragment-only change of the loaded page, which reloads nothing.
+    static func isSameDocument(_ url: URL, _ current: URL?) -> Bool {
+        guard let current, url.fragment != nil else { return false }
+        func strip(_ u: URL) -> URL? {
+            var c = URLComponents(url: u, resolvingAgainstBaseURL: false)
+            c?.fragment = nil
+            return c?.url
+        }
+        return strip(url) == strip(current)
+    }
+
     /// - Parameters:
     ///   - isMainFrame: false only for subframe navigations; a nil target frame
     ///     (`target=_blank`) counts as main-frame.
