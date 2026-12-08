@@ -28,6 +28,24 @@ All notable changes to Markee are documented here. Format roughly follows
 - Ticking a checkbox or saving a Quick Edit no longer strips the file's
   Finder tags and other extended attributes, and no longer splits a
   hard-linked file from its other links.
+- Pressing Esc in a Quick Edit with unsaved changes now asks before
+  discarding them, instead of throwing them away.
+- Logging out, restarting or shutting down while a Quick Edit has unsaved
+  changes no longer quits Markee silently; you get the Discard prompt.
+- Update Now asks before discarding an unsaved Quick Edit. If you keep
+  editing, the update is postponed cleanly instead of leaving an
+  "Installing update…" panel stuck on screen.
+- A document containing `<meta http-equiv="refresh">` no longer blanks the
+  preview.
+- With a Quick Edit open, clicking a checkbox whose line changed in another
+  editor now snaps the box back right away instead of showing the wrong
+  state until the edit closes.
+
+### Changed
+- The Quick Edit discard prompt names the file, makes Keep Editing the
+  default for Return and Esc, and binds Discard Changes to ⌘D.
+- The right-click menu no longer offers Reload, Open … in New Window or
+  Download items, which blanked the preview or did nothing.
 
 ## [1.3.0] — 2026-10-30
 

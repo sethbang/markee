@@ -98,9 +98,15 @@ enum UpdaterError: LocalizedError {
 
 import AppKit
 
+@MainActor
+protocol UpdateProgressReporting: AnyObject {
+    func setMessage(_ text: String)
+    func close()
+}
+
 /// A minimal modal-free panel shown while an update downloads and installs.
 @MainActor
-final class UpdateProgressPanel {
+final class UpdateProgressPanel: UpdateProgressReporting {
     private let panel: NSPanel
     private let label: NSTextField
 
@@ -242,6 +248,13 @@ final class Updater {
         }
     }
 
+    func presentUpdatePostponed() {
+        let alert = NSAlert()
+        alert.messageText = "Update postponed"
+        alert.informativeText = "Markee didn\u{2019}t quit, so the update wasn\u{2019}t installed. Check for updates again when you\u{2019}re ready."
+        alert.runModal()
+    }
+
     func presentUpToDate() {
         let alert = NSAlert()
         alert.messageText = "You're up to date"
@@ -368,31 +381,95 @@ final class Updater {
             return
         }
 
-        let progress = UpdateProgressPanel()
-        progress.show()
+        switch await Self.performInstall(release, steps: .live(installPath: installPath)) {
+        case .failed(let reason):
+            presentManualFallback(release, reason: reason)
+        case .quitCancelled:
+            presentUpdatePostponed()
+        case .keptEditing:
+            break
+        }
+    }
+
+    enum InstallOutcome: Equatable {
+        case keptEditing
+        case failed(String)
+        case quitCancelled
+    }
+
+    /// The install flow's side effects, injectable so tests can drive it
+    /// without downloading or terminating the process.
+    struct InstallSteps {
+        var confirmDiscardEdits: @MainActor () -> Bool
+        var showProgress: @MainActor () -> UpdateProgressReporting
+        var downloadAndStage: @MainActor (GitHubRelease) async throws -> URL
+        /// Launches the swap helper; returns a closure that stops it.
+        var launchHelper: @MainActor (URL) throws -> @MainActor () -> Void
+        var removeStaged: @MainActor (URL) -> Void
+        /// Returns only if the quit was cancelled.
+        var terminate: @MainActor () -> Void
+
+        static func live(installPath: String) -> InstallSteps {
+            InstallSteps(
+                confirmDiscardEdits: { PreviewController.confirmDiscardAllQuickEdits() },
+                showProgress: {
+                    let panel = UpdateProgressPanel()
+                    panel.show()
+                    return panel
+                },
+                downloadAndStage: { try await Updater.downloadAndStage($0) },
+                launchHelper: { staged in
+                    try Updater.stripQuarantine(staged)
+                    let helper = try Updater.launchSwapHelper(newBundle: staged, installPath: installPath)
+                    return { if helper.isRunning { helper.terminate() } }
+                },
+                removeStaged: { Updater.removeStagingDirectory(of: $0) },
+                terminate: { NSApp.terminate(nil) })
+        }
+    }
+
+    /// Removes the per-download `markee-update-*` folder holding `stagedBundle`.
+    static func removeStagingDirectory(of stagedBundle: URL) {
+        try? FileManager.default.removeItem(at: stagedBundle.deletingLastPathComponent())
+    }
+
+    /// Asks before any unsaved Quick Edit would be lost, before downloading
+    /// and again before the helper (an edit can open during the download).
+    /// If the quit is still cancelled, the helper is stopped and the staged
+    /// copy removed: the app stays usable and the next check offers it again.
+    static func performInstall(_ release: GitHubRelease, steps: InstallSteps) async -> InstallOutcome {
+        guard steps.confirmDiscardEdits() else { return .keptEditing }
+        let progress = steps.showProgress()
 
         let stagedBundle: URL
         do {
-            stagedBundle = try await Self.downloadAndStage(release)
+            stagedBundle = try await steps.downloadAndStage(release)
         } catch {
             progress.close()
-            presentManualFallback(release, reason: error.localizedDescription)
-            return
+            return .failed(error.localizedDescription)
         }
 
         progress.setMessage("Installing update…")
-        do {
-            try Self.stripQuarantine(stagedBundle)
-            try Self.launchSwapHelper(newBundle: stagedBundle, installPath: installPath)
-        } catch {
-            try? FileManager.default.removeItem(at: stagedBundle.deletingLastPathComponent())
+        guard steps.confirmDiscardEdits() else {
+            steps.removeStaged(stagedBundle)
             progress.close()
-            presentManualFallback(release, reason: error.localizedDescription)
-            return
+            return .keptEditing
+        }
+        let stopHelper: @MainActor () -> Void
+        do {
+            stopHelper = try steps.launchHelper(stagedBundle)
+        } catch {
+            steps.removeStaged(stagedBundle)
+            progress.close()
+            return .failed(error.localizedDescription)
         }
 
         // The helper waits for this process to exit, then swaps and relaunches.
-        NSApp.terminate(nil)
+        steps.terminate()
+        stopHelper()
+        steps.removeStaged(stagedBundle)
+        progress.close()
+        return .quitCancelled
     }
 
     nonisolated static func stripQuarantine(_ bundle: URL) throws {
@@ -442,7 +519,8 @@ final class Updater {
 
     /// Write `swapScript` to a temp file and launch it detached. It outlives
     /// this process by design — not waited on.
-    nonisolated static func launchSwapHelper(newBundle: URL, installPath: String) throws {
+    @discardableResult
+    nonisolated static func launchSwapHelper(newBundle: URL, installPath: String) throws -> Process {
         let script = swapScript
         let scriptURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("markee-swap-\(UUID().uuidString).sh")
@@ -458,5 +536,6 @@ final class Updater {
         ]
         try process.run()
         // Intentionally not waited on — it must outlive this process.
+        return process
     }
 }

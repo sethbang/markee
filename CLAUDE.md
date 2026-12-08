@@ -109,13 +109,16 @@ two Quick Look extensions under `Contents/PlugIns/`.
     (centered filename, sidebar toggle, back/forward chevrons, support heart,
     word-count pill) and the `NSWindow` accessor that flips the titlebar flags.
   - `TaskToggle.swift` — pure checkbox-line rewrite behind task write-back.
-  - `BlockEdit.swift` / `QuickEditState.swift` / `WindowCloseGuard.swift` —
+  - `BlockEdit.swift` / `QuickEditState.swift` / `WindowCloseGuard.swift` /
+    `SuddenTerminationGuard.swift` —
     Quick Edit (⌘↩): the pure conflict-checked line-range replacement behind
     write-back, the pure begin/save/focus decision plus the last `editState` /
     `contextBlock` the page reported and `QuickEditMenuChoice` (the right-click
     item: Edit Paragraph/List Item/List/Block/…, Open in Editor at This Line,
-    or nothing), and the window-delegate shim that vetoes a close over an
-    unsaved edit (forwards everything else to SwiftUI's delegate). Wiring lives
+    or nothing), the window-delegate shim that vetoes a close over an
+    unsaved edit (forwards everything else to SwiftUI's delegate), and the
+    per-window sudden-termination hold that keeps logout/restart from killing
+    the app past an unsaved edit (one disable at most, given back on deinit). Wiring lives
     in `PreviewController` (⌘↩ command, `saveBlockEdit`, discard confirmation)
     and `MarkeeWebView` (the context item). The main-menu item
     (`QuickEditMenuButton` in `MarkeeApp`) is greyed through the
@@ -130,8 +133,11 @@ two Quick Look extensions under `Contents/PlugIns/`.
   - `MarkeeWebView.swift` — `WKWebView` subclass reshaping the native
     right-click menu (`arrange`: Quick Edit's Edit … / Open in Editor at This
     Line first, a Copy As ▸ submenu under Copy, Reveal in Finder last; drops
-    WebKit's Copy Link with Highlight and Speech by their private
-    `WKMenuItemIdentifier…` strings).
+    WebKit's Copy Link with Highlight, Speech, Reload (it would load a fresh
+    template: blank preview, orphaned Quick Edit) and the Open … in New
+    Window / Download … items (no `WKUIDelegate` or download delegate, so
+    they do nothing) by their private `WKMenuItemIdentifier…` strings, which
+    `ContextMenuLayoutTests` resolves against WebKit's exported constants).
   - `Updater.swift` — in-app updater (checks GitHub Releases, downloads,
     validates, swaps in place, relaunches); `EditorLauncher.swift` —
     open-in-editor binary resolution + per-editor line-jump argv.
@@ -196,7 +202,7 @@ two Quick Look extensions under `Contents/PlugIns/`.
 - Swift loads `markee-app://app/template.html` into the WebView at window open.
 - After `app.js` finishes setup, it posts `{kind: "ready"}` via `webkit.messageHandlers.markee` → Swift flips `templateLoaded` and flushes any queued `render`.
 - Every file change: Swift reads the file, serializes `{source, fileName, docBase, wikiIndex, readOnly}` to JSON (plus `navigated` and `scrollTo` on cross-file navigation), calls `evaluateJavaScript("window.markee.render(<json>);")`.
-- JS posts back `ready`, `outline` (sidebar items), `scrollSection` (active heading), `docStats` (word-count pill), `findResult`, `error` (banner), `copyText` (writes the pasteboard), `taskToggle` (checkbox write-back) and `navigate` (in-window/new-window `.md` navigation), and Quick Edit's `blockEdit` (save request: `start`/`end` source lines, `original`, `replacement`), `editState` (`open`/`dirty`/`focused`) and `contextBlock` (label/editable/line of the right-clicked block). The full list lives at the top of `app.js`.
+- JS posts back `ready`, `outline` (sidebar items), `scrollSection` (active heading), `docStats` (word-count pill), `findResult`, `error` (banner), `copyText` (writes the pasteboard), `taskToggle` (checkbox write-back) and `navigate` (in-window/new-window `.md` navigation), and Quick Edit's `blockEdit` (save request: `start`/`end` source lines, `original`, `replacement`), `editState` (`open`/`dirty`/`focused`), `contextBlock` (label/editable/line of the right-clicked block) and `discardRequest` (Esc on a dirty edit; Swift asks, then cancels or refocuses). The full list lives at the top of `app.js`.
 - Relative URLs in markdown (e.g. `![](pic.png)`) resolve via a `<base href>` that `app.js` injects per render from the payload's `docBase` (`markee-doc://doc/<docDir-relative-to-workspace-root>/`, from `WorkspaceModel.docBase`). Swift's `DocSchemeHandler` is rooted at the workspace root and serves any file beneath it, with path traversal above the root blocked by `resolveSandboxed`.
 
 ## Non-obvious invariants (don't break these)
@@ -210,7 +216,11 @@ two Quick Look extensions under `Contents/PlugIns/`.
 - **The main frame only ever holds `template.html`** (`NavigationPolicy`). Any
   other main-frame load would replace the preview and inherit the bridge.
   `#fragment` links resolve against `<base href>` (the doc's directory), so
-  `app.js` scrolls them in place instead of letting them navigate.
+  `app.js` scrolls them in place instead of letting them navigate. Even the
+  template itself loads only when `loadTemplate` asked for it
+  (`expectsTemplateLoad`): a document's `<meta http-equiv=refresh>` or
+  `location.reload()` is cancelled, or the `ready` recovery would re-render
+  the same document and re-arm the reload in a tight loop.
 - **The web view owns a private undo manager** (`MarkeeWebView.undoManager`).
   Never let page editing reach the window's/document's: the read-only
   `FileDocument` gets marked edited → autosave → failed Revert → close hang.
@@ -248,7 +258,7 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `display: contents`, is NOT `markee-chrome`, and is unwrapped by
   `exportStandalone` and `renderedText`; any child/sibling selector in
   `theme.css` must account for it, as the lede rules do.
-- **Swift's `toggleTask` re-reads the file before writing** and bails unless the target line still matches `TaskToggle`'s regex (which must accept every marker render-core stamps: bullets, `1.`/`1)`, `>` prefixes) AND equals that line of `lastGoodSource` apart from the `[ ]`/`[x]` mark (`TaskToggle.toggledText(_:matching:line:checked:)`). The regex alone is NOT enough: an outside edit can shift a different task onto the clicked line, and re-renders pause for minutes during a Quick Edit. This comparison is the protection against clobbering concurrent edits; keep it. `lastGoodSource` is the text last sent to the page, so one render in flight is a known (IPC-sized) gap. Sources with a lone `\r` (on disk or rendered) are refused (`hasLoneCR`), and unwritable files are refused by `writeBack`. A drift bail re-renders from disk so the clicked checkbox snaps back (with an edit open it only raises the page's notice); refusals where nothing on disk changed (read-only, encoding, failed write) never raise that notice, and during an edit reset just the clicked box via `setTaskChecked`.
+- **Swift's `toggleTask` re-reads the file before writing** and bails unless the target line still matches `TaskToggle`'s regex (which must accept every marker render-core stamps: bullets, `1.`/`1)`, `>` prefixes) AND equals that line of `lastGoodSource` apart from the `[ ]`/`[x]` mark (`TaskToggle.toggledText(_:matching:line:checked:)`). The regex alone is NOT enough: an outside edit can shift a different task onto the clicked line, and re-renders pause for minutes during a Quick Edit. This comparison is the protection against clobbering concurrent edits; keep it. `lastGoodSource` is the text last sent to the page, so one render in flight is a known (IPC-sized) gap. Sources with a lone `\r` (on disk or rendered) are refused (`hasLoneCR`), and unwritable files are refused by `writeBack`. Every refusal snaps the clicked checkbox back: with no edit open by re-rendering from disk, with an edit open by resetting just that box via `setTaskChecked` (`undoTaskClick`). A drift bail during an edit also raises the page's disk-changed notice; refusals where nothing on disk changed (read-only, encoding, failed write) never do.
 - **Every write to the user's file goes through `PreviewController.writeBack`** (task toggle and Quick Edit save; never add a writer that bypasses it). It re-checks `isFileWritable`, then writes byte-compatibly: through symlinks (to the resolved target), in the encoding and BOM `readDecodedFile` detected. Writes go through `writePreservingMetadata` (`replaceItemAt`, or in place when hard-linked) so xattrs/Finder tags, mode and hard links survive — never `Data.write(.atomic)`.
 - **Line endings are preserved** in `TaskToggle` by splitting on `"\n"`, leaving trailing `\r` inside each line, and joining on `"\n"`. Don't "normalize" them.
 - **`Resources/Support Markee.md` must contain no task checkboxes.** It's opened from the read-only app bundle; a `- [ ]`/`- [x]` would invite a task-toggle write-back that fails against the signed bundle. Keep the support-nudge copy checkbox-free.
@@ -261,8 +271,9 @@ two Quick Look extensions under `Contents/PlugIns/`.
   the edit open) unless the lines still equal what the editor opened with, so a
   concurrent edit elsewhere is never clobbered; it ignores `blockEdit` unless an
   edit is open (a repeated ⌘↩ must not apply twice). Re-renders pause while an
-  edit is open (outside watcher changes and task-toggle drift bails only
-  raise a notice; `index-ready` is skipped), and
+  edit is open (an outside watcher change only raises a notice; a task-toggle
+  drift bail raises it and resets just the clicked box; `index-ready` is
+  skipped), and
   `quickEdit` is cleared BEFORE the write so the watcher event for our own save
   is an ordinary re-render. Writes go through `writeBack`, keeping the symlink
   target, encoding/BOM, metadata and per-line `\r`; `BlockEdit`'s doc comment pins which `\r`
@@ -280,8 +291,22 @@ two Quick Look extensions under `Contents/PlugIns/`.
   next event against those bytes once (cleared on navigation), so only outside
   changes count as re-renders watched or raise the disk-changed notice. A clean
   edit is closed inside `confirmDiscardQuickEdit` so the page's closing
-  `editState` doesn't render twice; a WebContent crash reload re-reads disk.
-  `onJSCall`, `writeFile` and `appBundleURL` are test hooks.
+  `editState` doesn't render twice. Every path that replaces the page resets
+  `quickEdit` (its text is gone): `reloadTemplateAndRerender` (a WebContent
+  crash reload), the crash-cap branch, and a `ready` arriving while
+  `templateLoaded` is already true, which means something reloaded the
+  template behind our back and re-renders `sourceForFreshPage()`. That last
+  check relies on every intended template reload setting `templateLoaded =
+  false` first; a new reload path that skips it wipes the open edit. Esc on a
+  dirty edit never drops it in the page: the page posts `discardRequest`,
+  Swift asks, and only then calls `cancelQuickEdit` (which closes without
+  asking), clearing `quickEdit` first so `loadFromDisk` is the only re-render;
+  a held (repeating) Esc neither asks nor dismisses the alert. `quickEdit`'s
+  `didSet` drives `SuddenTerminationGuard` from `needsDiscardConfirmation`, so
+  every assignment toggles the process-wide sudden-termination count; that
+  hold is what keeps Info.plist's `NSSupportsSuddenTermination` safe.
+  `onJSCall`, `writeFile`, `appBundleURL`, `discardPrompt` and the
+  `suddenTermination:` init parameter are test hooks.
 - **Renaming the app means updating four things in lockstep**: bundle id (`com.markee.preview`), URL schemes (`markee-app`, `markee-doc`), JS global (`window.markee`), and the `webkit.messageHandlers` name (`markee`).
 - **The custom titlebar relies on `WindowAccessor` flipping `titlebarAppearsTransparent` / `titleVisibility` / `.fullSizeContentView` on the host `NSWindow`.** SwiftUI's `.toolbar` modifier reintroduces a toolbar area — don't add it back. The traffic-light gutter in `MarkeeTitlebar` is reserved by `leftGutter: 78` and mirrored on the right; the centered filename's symmetric inset (`titleInset`) is derived from the gutter plus the toggle and chevron widths, so adding a titlebar control means adding its width there. The filename truncates (middle) rather than drawing under the controls.
 - **`pickActiveHeading` (util.js) and the IntersectionObserver (app.js) are paired.** The observer uses `rootMargin: "0px 0px -80% 0px"` to fire when a heading enters the top 20% of the viewport; the helper picks the last heading whose top is ≤ 20% of viewport height. If you change one, change the other to match.

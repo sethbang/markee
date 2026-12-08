@@ -83,7 +83,11 @@ final class QuickEditWatcherTests: XCTestCase {
         let (controller, file) = try await makeController("- [ ] a\n- [ ] b\n- [ ] c\n")
         send(controller, ["kind": "ready"])
         var calls: [String] = []
-        controller.onJSCall = { fn, _ in calls.append(fn) }
+        var resets: [[Any]] = []
+        controller.onJSCall = { fn, args in
+            calls.append(fn)
+            if fn == "setTaskChecked" { resets.append(args) }
+        }
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
         let shifted = "- [ ] new\n- [ ] a\n- [ ] b\n- [ ] c\n"
         try Data(shifted.utf8).write(to: file, options: .atomic)
@@ -95,7 +99,10 @@ final class QuickEditWatcherTests: XCTestCase {
         await settle()
 
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), shifted)
-        XCTAssertEqual(calls, [], "no write, so no watcher event, render or second notice")
+        XCTAssertEqual(calls, ["setTaskChecked"],
+                       "only the clicked box snaps back: no write, watcher event, render or second notice")
+        XCTAssertEqual(resets.first?.first as? Int, 1)
+        XCTAssertEqual(resets.first?.last as? Bool, false)
         withExtendedLifetime(controller) {}
     }
 

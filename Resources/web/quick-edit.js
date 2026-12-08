@@ -1,7 +1,8 @@
 // Quick Edit — swaps one rendered block for its raw Markdown, in place.
 // Swift drives it through window.markee.beginQuickEdit / focusQuickEdit /
 // saveQuickEdit / cancelQuickEdit / resolveQuickEdit / noticeQuickEdit and
-// receives (kind) blockEdit/editState/contextBlock via webkit.messageHandlers.markee.
+// receives (kind) blockEdit/editState/contextBlock/discardRequest via
+// webkit.messageHandlers.markee.
 
 (function () {
     "use strict";
@@ -234,7 +235,9 @@
         textarea.addEventListener("keydown", (ev) => {
             if (ev.key !== "Escape" || ev.isComposing || ev.keyCode === 229) return;
             ev.preventDefault();
-            cancelQuickEdit();
+            const action = edit ? core.escapeAction(edit, ev.repeat) : "ignore";
+            if (action === "close") cancelQuickEdit();
+            else if (action === "confirm") post("discardRequest");
         });
         textarea.addEventListener("focus", postState);
         textarea.addEventListener("blur", postState);

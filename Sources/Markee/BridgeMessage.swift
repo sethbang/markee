@@ -17,6 +17,7 @@ enum BridgeMessage: Equatable {
     case blockEdit(start: Int, end: Int, original: String, replacement: String)
     case editState(open: Bool, dirty: Bool, focused: Bool)
     case contextBlock(label: String?, editable: Bool, line: Int?)
+    case discardRequest
 
     /// Nil for an unknown kind or a message missing a required field.
     init?(body: Any) {
@@ -61,6 +62,8 @@ enum BridgeMessage: Equatable {
             self = .editState(open: body["open"] as? Bool ?? false,
                               dirty: body["dirty"] as? Bool ?? false,
                               focused: body["focused"] as? Bool ?? false)
+        case "discardRequest":
+            self = .discardRequest
         case "contextBlock":
             self = .contextBlock(label: body["label"] as? String,
                                  editable: body["editable"] as? Bool ?? false,

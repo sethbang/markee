@@ -232,3 +232,117 @@ final class SwapScriptTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path + ".old"))
     }
 }
+
+@MainActor
+final class InstallFlowTests: XCTestCase {
+    private final class FakeProgress: UpdateProgressReporting {
+        let log: (String) -> Void
+        init(log: @escaping (String) -> Void) { self.log = log }
+        func setMessage(_ text: String) { log("message:\(text)") }
+        func close() { log("closeProgress") }
+    }
+
+    private let release = GitHubRelease(json: Data("""
+        {"tag_name":"v99.0.0","html_url":"https://example.com/r",
+         "assets":[{"name":"Markee.app.zip","browser_download_url":"https://example.com/z"}]}
+        """.utf8))!
+    private let staged = URL(fileURLWithPath: "/tmp/markee-update-x/Markee.app")
+    private var events: [String] = []
+
+    private struct StubFailure: LocalizedError {
+        var errorDescription: String? { "stub failure" }
+    }
+
+    private func steps(confirm: [Bool] = [true, true],
+                       downloadThrows: Bool = false,
+                       launchThrows: Bool = false) -> Updater.InstallSteps {
+        var answers = confirm
+        return Updater.InstallSteps(
+            confirmDiscardEdits: { [unowned self] in
+                events.append("confirm")
+                guard !answers.isEmpty else {
+                    XCTFail("unexpected confirm")
+                    return false
+                }
+                return answers.removeFirst()
+            },
+            showProgress: { [unowned self] in
+                events.append("showProgress")
+                return FakeProgress { [unowned self] in events.append($0) }
+            },
+            downloadAndStage: { [unowned self] _ in
+                events.append("download")
+                if downloadThrows { throw StubFailure() }
+                return staged
+            },
+            launchHelper: { [unowned self] _ in
+                events.append("launchHelper")
+                if launchThrows { throw StubFailure() }
+                return { [unowned self] in events.append("stopHelper") }
+            },
+            removeStaged: { [unowned self] _ in events.append("removeStaged") },
+            terminate: { [unowned self] in events.append("terminate") })
+    }
+
+    func test_keepEditingBeforeDownloadDoesNothing() async {
+        let outcome = await Updater.performInstall(release, steps: steps(confirm: [false]))
+        XCTAssertEqual(outcome, .keptEditing)
+        XCTAssertEqual(events, ["confirm"])
+    }
+
+    /// The stub `terminate` returns, as `NSApp.terminate` does when a quit is
+    /// cancelled: the panel must close and the waiting helper must not linger.
+    func test_cancelledQuitStopsHelperAndClosesPanel() async {
+        let outcome = await Updater.performInstall(release, steps: steps())
+        XCTAssertEqual(outcome, .quitCancelled)
+        XCTAssertEqual(events.first, "confirm")
+        XCTAssertEqual(Array(events.suffix(4)), ["terminate", "stopHelper", "removeStaged", "closeProgress"])
+    }
+
+    func test_keepEditingAfterDownloadDiscardsStagedCopy() async {
+        let outcome = await Updater.performInstall(release, steps: steps(confirm: [true, false]))
+        XCTAssertEqual(outcome, .keptEditing)
+        XCTAssertFalse(events.contains("launchHelper"))
+        XCTAssertFalse(events.contains("terminate"))
+        XCTAssertEqual(Array(events.suffix(2)), ["removeStaged", "closeProgress"])
+    }
+
+    func test_confirmsAgainBeforeLaunchingHelper() async throws {
+        _ = await Updater.performInstall(release, steps: steps())
+        let download = try XCTUnwrap(events.firstIndex(of: "download"))
+        let launch = try XCTUnwrap(events.firstIndex(of: "launchHelper"))
+        XCTAssertLessThan(download, launch)
+        XCTAssertTrue(events[download..<launch].contains("confirm"))
+    }
+
+    func test_downloadFailureClosesPanelAndNeverQuits() async {
+        let outcome = await Updater.performInstall(release, steps: steps(downloadThrows: true))
+        XCTAssertEqual(outcome, .failed("stub failure"))
+        XCTAssertFalse(events.contains("launchHelper"))
+        XCTAssertFalse(events.contains("terminate"))
+        XCTAssertFalse(events.contains("removeStaged"))
+        XCTAssertEqual(events.last, "closeProgress")
+    }
+
+    func test_helperLaunchFailureRemovesStagedCopyAndClosesPanel() async {
+        let outcome = await Updater.performInstall(release, steps: steps(launchThrows: true))
+        XCTAssertEqual(outcome, .failed("stub failure"))
+        XCTAssertFalse(events.contains("terminate"))
+        XCTAssertEqual(Array(events.suffix(2)), ["removeStaged", "closeProgress"])
+    }
+
+    /// The live step deletes the per-download folder, never its parent.
+    func test_removeStagingDirectoryDeletesOnlyTheDownloadFolder() throws {
+        let parent = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkeeStagingTests-\(UUID().uuidString)")
+        let staging = parent.appendingPathComponent("markee-update-x")
+        let bundle = staging.appendingPathComponent("Markee.app")
+        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        Updater.removeStagingDirectory(of: bundle)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: parent.path))
+    }
+}

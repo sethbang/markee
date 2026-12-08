@@ -46,4 +46,13 @@ final class NavigationPolicyTests: XCTestCase {
         XCTAssertFalse(NavigationPolicy.isSafeToOpen(URL(fileURLWithPath: "/w/Evil.app")))
         XCTAssertFalse(NavigationPolicy.isSafeToOpen(URL(fileURLWithPath: "/w/page.html")))
     }
+
+    func test_isSameDocumentOnlyForFragmentChanges() {
+        let page = URL(string: "markee-app://app/template.html")!
+        XCTAssertTrue(NavigationPolicy.isSameDocument(URL(string: "markee-app://app/template.html#x")!, page))
+        XCTAssertFalse(NavigationPolicy.isSameDocument(page, page), "a reload of the same URL is not same-document")
+        XCTAssertFalse(NavigationPolicy.isSameDocument(URL(string: "markee-app://app/template.html#x")!, nil))
+        XCTAssertFalse(NavigationPolicy.isSameDocument(URL(string: "markee-app://app/other.html#x")!, page))
+    }
+
 }
