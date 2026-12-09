@@ -647,8 +647,8 @@ private struct SearchPalette: View {
     /// keys before the TextField's field editor does.
     private func installArrowMonitor() {
         guard arrowMonitor == nil else { return }
-        weak let window = controller.webView.window
-        arrowMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak controller] event in
+        let window = controller.webView.window
+        arrowMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak controller, weak window] event in
             guard let controller, let window, event.window === window else { return event }
             let composing = (window.firstResponder as? NSTextView)?.hasMarkedText() ?? false
             guard let step = SearchPaletteKeys.step(keyCode: event.keyCode, modifiers: event.modifierFlags,
