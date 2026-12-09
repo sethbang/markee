@@ -203,7 +203,10 @@ two Quick Look extensions under `Contents/PlugIns/`.
   (helpers, render snapshot + source lines + attrs allowlist, wiki-links,
   reflow); `Tests/snapshots/sample.html` is the render golden;
   `Tests/ci-config.test.js` pins the workflow hardening below and the plist
-  version check
+  version check. Performance tests use `Tests/support/scaling.js`
+  (`assertNearLinear`: 4x input must cost well under a quadratic's 16x),
+  never a wall-clock budget, which flakes on a loaded runner and can block a
+  release (`verify` runs `just test`)
 - `.github/workflows/` — `ci.yml` (on push/PR: plist-version check,
   SwiftLint, ShellCheck on `scripts/*.sh` + `Resources/cli/markee`,
   actionlint, then build/test) and `release.yml` (tag-triggered signed +

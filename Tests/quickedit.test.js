@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { syntaxSpans, mapSelection, blockInfo, sliceLines, hasLoneCR, skipBlankLines, escapeAction } = require("../Resources/web/quick-edit-core.js");
+const { assertNearLinear } = require("./support/scaling.js");
 
 test("spans concatenate back to source", () => {
     const samples = [
@@ -170,12 +171,18 @@ test("mapSelection returns null when the regex engine throws", () => {
     }
 });
 
-test("adversarial bracket line is fast and still concatenates", () => {
-    const s = "[[[".repeat(6000) + "](".repeat(6000) + "](".repeat(1000);
-    const t = Date.now();
-    const out = syntaxSpans(s, "prose").map(x => x.text).join("");
-    assert.ok(Date.now() - t < 500, "took " + (Date.now() - t) + "ms");
-    assert.equal(out, s);
+test("adversarial bracket line scales linearly and still concatenates", () => {
+    // Sizes sit well above MAX_TAIL (2000): below it the capped scan is
+    // quadratic by design.
+    const line = (k) => "[[[".repeat(1500 * k) + "](".repeat(1500 * k) + "](".repeat(250 * k);
+    assertNearLinear(line, (s) => syntaxSpans(s, "prose"), { runs: 2, maxRatio: 11 });
+    const s = line(4);
+    assert.equal(syntaxSpans(s, "prose").map(x => x.text).join(""), s);
+});
+
+test("the scaling check catches a quadratic", () => {
+    const quadratic = (n) => { let x = 0; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) x += i ^ j; return x; };
+    assert.throws(() => assertNearLinear((k) => 1500 * k, quadratic, { floorMs: 0 }), /4x input took/);
 });
 
 test("skipBlankLines lands on the next non-blank line", () => {
