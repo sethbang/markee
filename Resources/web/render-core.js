@@ -22,10 +22,12 @@
     }
 
     // YAML front matter: an opening `---` line through a closing `---` or `...`
-    // line. CRLF-tolerant; the closer may end the file. The single definition
+    // line. CRLF-tolerant; the closer may end the file. An opener followed by a
+    // blank line is a thematic break instead, or a note opening with a rule
+    // would hide everything up to its next `---`. The single definition
     // shared by rendering, task/heading line numbers and reflow — they must
     // agree on where the body starts or task write-back targets the wrong line.
-    const FRONT_MATTER = /^---[ \t]*\r?\n(?:[\s\S]*?\r?\n)?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
+    const FRONT_MATTER = /^---[ \t]*\r?\n(?![ \t]*\r?\n)(?:[\s\S]*?\r?\n)?(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/;
 
     // Split `source` into a leading BOM, the verbatim front-matter block, and the
     // body. `lineCount` is the number of source lines before the body, so body
@@ -49,6 +51,8 @@
         return { body: parts.body, lineCount: parts.lineCount };
     }
 
+    const STAMP_NAMES = "(?:line|line-end|markee-stamp)";
+    const STAMP_ATTR = new RegExp("^data-" + STAMP_NAMES + "$", "i");
     const RANGE_TOKENS = new Set([
         "paragraph_open", "heading_open", "list_item_open", "bullet_list_open", "ordered_list_open", "blockquote_open", "table_open",
         "hr", "dl_open", "dt_open", "dd_open"
@@ -175,6 +179,9 @@
                 if (t.type === "bullet_list_open" || t.type === "ordered_list_open" || t.type === "list_item_open") {
                     while (end - t.map[0] > 1 && isBlankAtDepth(lines[end - 1] || "", quoteDepth)) end--;
                 }
+                // attrSet matches names exactly; the HTML parser lowercases
+                // them and keeps the first duplicate, so drop every case variant.
+                if (t.attrs) t.attrs = t.attrs.filter((a) => !STAMP_ATTR.test(a[0]));
                 t.attrSet("data-line", String(t.map[0] + offset));
                 t.attrSet("data-line-end", String(end + offset));
                 if (key) t.attrSet("data-markee-stamp", key);
@@ -286,6 +293,19 @@
         });
     }
 
+    const AUTO_HIGHLIGHT_MAX_CHARS = 20000;
+    const AUTO_HIGHLIGHT_MAX_LINES = 500;
+    const AUTO_HIGHLIGHT_CACHE_SIZE = 64;
+
+    function autoDetectable(str) {
+        if (str.length > AUTO_HIGHLIGHT_MAX_CHARS) return false;
+        let lines = 0;
+        for (let i = str.indexOf("\n"); i !== -1; i = str.indexOf("\n", i + 1)) {
+            if (++lines > AUTO_HIGHLIGHT_MAX_LINES) return false;
+        }
+        return true;
+    }
+
     // Build a configured markdown-it instance. `deps.markdownit` is required;
     // `deps.hljs` enables syntax highlighting (omitted in Node → escaped code).
     // Plugin deps are optional and skipped when absent.
@@ -294,6 +314,20 @@
         const markdownit = deps.markdownit;
         const hljs = deps.hljs;
         if (typeof markdownit !== "function") return null;
+
+        const autoCache = new Map();
+        const autoHighlight = (str) => {
+            if (autoCache.has(str)) {
+                const hit = autoCache.get(str);
+                autoCache.delete(str);
+                autoCache.set(str, hit);
+                return hit;
+            }
+            const html = hljs.highlightAuto(str).value;
+            autoCache.set(str, html);
+            if (autoCache.size > AUTO_HIGHLIGHT_CACHE_SIZE) autoCache.delete(autoCache.keys().next().value);
+            return html;
+        };
 
         const m = markdownit({
             html: true,
@@ -311,9 +345,11 @@
                             "</code></pre>";
                     } catch (_) { /* fall through */ }
                 }
-                if (hljs) {
+                // A named-but-unknown language is never guessed (```dot came out as
+                // CSS); auto-detection runs every grammar, so it is capped and memoized.
+                if (hljs && !lang && autoDetectable(str)) {
                     try {
-                        return '<pre class="hljs"><code>' + hljs.highlightAuto(str).value + "</code></pre>";
+                        return '<pre class="hljs"><code>' + autoHighlight(str) + "</code></pre>";
                     } catch (_) { /* fall through */ }
                 }
                 return '<pre class="hljs"><code>' + escapeHtml(str) + "</code></pre>";
@@ -328,7 +364,7 @@
         // Allowlist: unrestricted, `{onmouseover="…"}` emits event-handler
         // attributes — script injection independent of `html: true`. The
         // source-range stamps are render-core's alone.
-        use(deps.attrs, { allowedAttributes: ["id", "class", /^data-(?!line$|line-end$|markee-stamp$)/, "width", "height", "lang", "title", "dir"] });
+        use(deps.attrs, { allowedAttributes: ["id", "class", new RegExp("^data-(?!" + STAMP_NAMES + "$)", "i"), "width", "height", "lang", "title", "dir"] });
         use(deps.taskLists, { enabled: true, label: true });
         m.use(gfmAutolinkPlugin);
         m.use(wikiLinkPlugin);
@@ -341,6 +377,7 @@
         escapeHtml: escapeHtml,
         isSelfContainedHtml: isSelfContainedHtml,
         splitFrontMatter: splitFrontMatter,
-        stripFrontMatter: stripFrontMatter
+        stripFrontMatter: stripFrontMatter,
+        STAMP_ATTR: STAMP_ATTR
     };
 });

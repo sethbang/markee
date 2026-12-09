@@ -47,6 +47,23 @@ final class NavigationPolicyTests: XCTestCase {
         XCTAssertFalse(NavigationPolicy.isSafeToOpen(URL(fileURLWithPath: "/w/page.html")))
     }
 
+    func test_viewableTypesThatCanCarryActiveContentAreRevealedInstead() {
+        for name in ["d.svg", "d.svgz", "l.m3u", "l.m3u8", "l.pls", "t.csv", "t.tsv"] {
+            XCTAssertFalse(NavigationPolicy.isSafeToOpen(URL(fileURLWithPath: "/w/" + name)), name)
+        }
+        for name in ["a.jpg", "a.gif", "a.mp3", "a.mp4", "a.log"] {
+            XCTAssertTrue(NavigationPolicy.isSafeToOpen(URL(fileURLWithPath: "/w/" + name)), name)
+        }
+    }
+
+    func test_locationAndInstallerTypesNeverOpen() {
+        let names = ["a.webloc", "a.fileloc", "a.inetloc", "a.terminal", "a.mobileconfig",
+                     "a.pkg", "a.dmg", "a.scpt", "a.workflow", "a.command", "a.app"]
+        for name in names {
+            XCTAssertFalse(NavigationPolicy.isSafeToOpen(URL(fileURLWithPath: "/w/" + name)), name)
+        }
+    }
+
     func test_isSameDocumentOnlyForFragmentChanges() {
         let page = URL(string: "markee-app://app/template.html")!
         XCTAssertTrue(NavigationPolicy.isSameDocument(URL(string: "markee-app://app/template.html#x")!, page))

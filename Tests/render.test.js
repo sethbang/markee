@@ -52,6 +52,36 @@ test("markdown-it-attrs never emits event-handler or style attributes", () => {
     assert.match(html, /data-k="v"/);
 });
 
+test("markdown-it-attrs can't forge source-line stamps in any letter case", () => {
+    const md = buildNodeRenderer();
+    const src = "intro\n\npara {data-Line=0 data-LINE-END=9 Data-Markee-Stamp=k data-ok=1}\n\n# Title {DATA-LINE=0}\n";
+    const html = md.render(src, { stampKey: "KEY" });
+    // The HTML parser lowercases names and keeps the first duplicate, so any
+    // case variant ahead of the real stamp would win in the DOM.
+    const stampAttrs = html.match(/\sdata-(?:line|line-end|markee-stamp)=/gi) || [];
+    assert.ok(stampAttrs.every((a) => a === a.toLowerCase()), html);
+    assert.match(html, /<p data-ok="1" data-line="2" data-line-end="3" data-markee-stamp="KEY">/);
+    assert.match(html, /<h1 data-line="4" data-line-end="5" data-markee-stamp="KEY">Title<\/h1>/);
+});
+
+test("source-line stamping drops case-variant stamps that bypass markdown-it-attrs", () => {
+    const md = buildNodeRenderer();
+    md.core.ruler.before("markee_source_lines", "forge_stamps", (state) => {
+        state.tokens.forEach((t) => {
+            if (t.type === "paragraph_open") {
+                t.attrPush(["data-Line", "0"]);
+                t.attrPush(["DATA-LINE-END", "9"]);
+                t.attrPush(["Data-Markee-Stamp", "forged"]);
+            }
+        });
+    });
+    const html = md.render("intro\n\npara\n", { stampKey: "KEY" });
+    const stampAttrs = html.match(/\sdata-(?:line|line-end|markee-stamp)=/gi) || [];
+    assert.ok(stampAttrs.every((a) => a === a.toLowerCase()), html);
+    assert.ok(!html.includes("forged"), html);
+    assert.match(html, /<p data-line="2" data-line-end="3" data-markee-stamp="KEY">para<\/p>/);
+});
+
 // ---- source-line stamping (task write-back targets) -------------------------
 // Mirrors Swift's toggleTask guard: the stamped line must be the task's own
 // marker line, or a click rewrites some other line of the file.
@@ -134,6 +164,23 @@ test("splitFrontMatter keeps BOM and block verbatim", () => {
     assert.equal(parts.lineCount, 3);
     assert.equal(splitFrontMatter("--- not fm\n").frontMatter, "");
     assert.equal(splitFrontMatter("---\na: 1\n---").body, "");
+});
+
+test("a leading --- followed by a blank line is a thematic break, not front matter", () => {
+    const { splitFrontMatter } = require(path.join(ROOT, "Resources", "web", "render-core.js"));
+    const src = "---\n\n# Title\n\nSome text\n\n---\n\nMore\n";
+    const parts = splitFrontMatter(src);
+    assert.equal(parts.frontMatter, "");
+    assert.equal(parts.body, src);
+    assert.equal(parts.lineCount, 0);
+    assert.equal(splitFrontMatter("---\r\n\r\n# T\r\n---\r\n").frontMatter, "");
+    assert.equal(splitFrontMatter("---\n   \n# T\n---\n").frontMatter, "");
+    assert.equal(splitFrontMatter("---\r\ntitle: x\r\n---\r\nb").frontMatter, "---\r\ntitle: x\r\n---\r\n");
+    assert.equal(splitFrontMatter("---\n---\nb\n").frontMatter, "---\n---\n");
+    const html = buildNodeRenderer().render(stripFrontMatter(src).body);
+    assert.match(html, /<hr/);
+    assert.match(html, /<h1[^>]*>Title<\/h1>/);
+    assertTaskLines("---\n\n- [ ] a\n\n---\n", [2]);
 });
 
 test("autolinks follow GFM: www. and schemes link, bare file names don't", () => {
@@ -453,4 +500,60 @@ test("many open tags between paragraphs stay fast", () => {
     const html = buildNodeRenderer().render(src);
     assert.ok(Date.now() - t < 2000, "took " + (Date.now() - t) + "ms");
     assert.ok(!html.includes("markee-html-block"));
+});
+
+function buildHighlightingRenderer() {
+    const real = require(path.join(ROOT, "Resources", "web", "vendor", "highlight", "highlight.min.js"));
+    const calls = { auto: 0 };
+    const hljs = {
+        getLanguage: (l) => real.getLanguage(l),
+        highlight: (s, o) => real.highlight(s, o),
+        highlightAuto: (s) => { calls.auto++; return real.highlightAuto(s); }
+    };
+    const md = createRenderer({
+        markdownit: require(path.join(VENDOR, "markdown-it.min.js")),
+        hljs
+    });
+    return { md, calls };
+}
+
+test("a fence naming an unknown language renders as escaped plain text", () => {
+    const { md, calls } = buildHighlightingRenderer();
+    const html = md.render("```dot\ndigraph G { a -> b; b -> c [label=\"x\"]; }\n```\n");
+    assert.equal(calls.auto, 0);
+    assert.ok(!html.includes("hljs-"), html);
+    assert.match(html, /<pre data-line="0" data-line-end="3" class="hljs"><code>digraph G \{ a -&gt; b; b -&gt; c \[label=&quot;x&quot;\]; \}\n<\/code><\/pre>/);
+});
+
+test("a known-language fence still highlights", () => {
+    const { md } = buildHighlightingRenderer();
+    assert.match(md.render("```js\nconst a = 1;\n```\n"), /<code class="language-js"><span class="hljs-keyword">const<\/span>/);
+});
+
+test("a large unlabeled fence skips auto-detection", () => {
+    const { md, calls } = buildHighlightingRenderer();
+    const body = "2026-12-08 12:00:00 INFO worker=1 processed id=42 status=ok\n".repeat(5000);
+    const html = md.render("```\n" + body + "```\n");
+    assert.equal(calls.auto, 0);
+    assert.ok(!html.includes("hljs-"));
+    assert.match(html, /^<pre data-line="0" data-line-end="5002" class="hljs"><code>2026-12-08/);
+});
+
+test("an unlabeled fence over the line cap skips auto-detection even when short", () => {
+    const over = buildHighlightingRenderer();
+    over.md.render("```\n" + "x\n".repeat(501) + "```\n");
+    assert.equal(over.calls.auto, 0);
+    const at = buildHighlightingRenderer();
+    at.md.render("```\n" + "x\n".repeat(500) + "```\n");
+    assert.equal(at.calls.auto, 1);
+});
+
+test("unlabeled fence auto-detection is memoized across renders", () => {
+    const { md, calls } = buildHighlightingRenderer();
+    const src = "```\nfunction f(x) { return x + 1; }\n```\n";
+    const first = md.render(src);
+    const second = md.render(src);
+    assert.equal(calls.auto, 1);
+    assert.equal(first, second);
+    assert.ok(first.includes("hljs-"));
 });

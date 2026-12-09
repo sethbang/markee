@@ -164,6 +164,142 @@ final class WebRendererTests: XCTestCase {
         XCTAssertTrue(body.contains("<b>x</b>"))
     }
 
+    /// The exported file has no template CSP around it, so it carries its own:
+    /// the document's raw script stays dead, while math fonts, highlighting,
+    /// diagrams and inlined images still display offline.
+    func test_exportCarriesScriptBlockingCSP() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/mermaid/mermaid.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        let pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        let source = """
+            # T
+
+            $x^2$
+
+            ```swift
+            let a = 1
+            ```
+
+            ```mermaid
+            graph TD; A-->B
+            ```
+
+            ![p](\(pixel))
+
+            <img src="nope.png" onerror="window.pwned='onerror'">
+            <script>window.pwned='script'</script>
+            """
+        try await renderer.render(source: source, fileName: "x.md", readOnly: false)
+        var hasSVG = false
+        for _ in 0..<200 where !hasSVG {
+            try await Task.sleep(for: .milliseconds(100))
+            hasSVG = (try await renderer.webView.evaluateJavaScript(
+                "!!document.querySelector('#content pre.mermaid svg')") as? Bool) ?? false
+        }
+        XCTAssertTrue(hasSVG)
+        let html = try await renderer.webView.callAsyncJavaScript(
+            "return await window.markee.exportStandalone();", contentWorld: .page) as? String ?? ""
+
+        let afterHead = html.components(separatedBy: "<head>\n").dropFirst().first ?? ""
+        let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\""
+        XCTAssertTrue(afterHead.hasPrefix(csp), "CSP meta must be the first thing in <head>")
+        let policy = afterHead.dropFirst(csp.count).prefix { $0 != "\"" }
+        XCTAssertTrue(policy.contains("default-src 'none'"))
+        XCTAssertFalse(policy.contains("script-src"))
+        XCTAssertTrue(policy.contains("form-action 'none'"))
+        XCTAssertTrue(policy.contains("base-uri 'none'"))
+
+        // Open the export as a browser would and record every CSP violation.
+        let config = WKWebViewConfiguration()
+        config.userContentController.addUserScript(WKUserScript(source: """
+            window.__violations = [];
+            document.addEventListener('securitypolicyviolation', (e) => {
+                window.__violations.push(e.effectiveDirective + ' ' + e.blockedURI);
+            });
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+        let viewer = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
+        viewer.loadHTMLString(html, baseURL: nil)
+        var probe: [String: Any] = [:]
+        for _ in 0..<100 {
+            try await Task.sleep(for: .milliseconds(100))
+            let json = try? await viewer.callAsyncJavaScript("""
+                if (document.readyState !== 'complete') return null;
+                await document.fonts.ready;
+                const img = document.querySelector('img[alt="p"]');
+                return JSON.stringify({
+                    pwned: window.pwned || null,
+                    violations: window.__violations,
+                    katexFont: Array.from(document.fonts).some((f) => /KaTeX/.test(f.family) && f.status === 'loaded'),
+                    hljs: !!document.querySelector('.hljs-keyword') &&
+                        getComputedStyle(document.querySelector('.hljs-keyword')).color !== getComputedStyle(document.body).color,
+                    svg: !!document.querySelector('pre.mermaid svg'),
+                    img: !!img && img.complete && img.naturalWidth === 1
+                });
+                """, contentWorld: .page) as? String
+            if let json, let obj = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
+                probe = obj
+                break
+            }
+        }
+        XCTAssertTrue(probe["pwned"] is NSNull, "document script ran in the export: \(probe)")
+        let violations = (probe["violations"] as? [String]) ?? []
+        XCTAssertTrue(violations.allSatisfy { $0.hasPrefix("script-src") || $0.hasPrefix("img-src") },
+                      "export rendering blocked by its own CSP: \(violations)")
+        XCTAssertEqual(probe["katexFont"] as? Bool, true, "\(probe)")
+        XCTAssertEqual(probe["hljs"] as? Bool, true, "\(probe)")
+        XCTAssertEqual(probe["svg"] as? Bool, true, "\(probe)")
+        XCTAssertEqual(probe["img"] as? Bool, true, "\(probe)")
+    }
+
+    /// A local image must still show when the exported file is opened beside
+    /// it: the export's CSP must not block what the export leaves relative.
+    func test_exportedLocalImageStillLoadsBesideTheFile() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("export-img-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8DwnwEJMCIAAD8gBP1g0Q8VAAAAAElFTkSuQmCC")!
+        try png.write(to: dir.appendingPathComponent("pic.png"))
+        let renderer = WebRenderer(docRoot: dir, webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        try await renderer.render(source: "# I\n\n![p](pic.png)\n", fileName: "i.md", readOnly: true)
+        let html = try await renderer.webView.callAsyncJavaScript(
+            "return await window.markee.exportStandalone();", contentWorld: .page) as? String ?? ""
+        let out = dir.appendingPathComponent("i.html")
+        try html.write(to: out, atomically: true, encoding: .utf8)
+        let viewer = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        viewer.loadFileURL(out, allowingReadAccessTo: dir)
+        var width = 0
+        var src = ""
+        for _ in 0..<50 {
+            try await Task.sleep(for: .milliseconds(100))
+            let json = try? await viewer.callAsyncJavaScript("""
+                const img = document.querySelector('img[alt="p"]');
+                if (document.readyState !== 'complete' || !img || !img.complete) return null;
+                return JSON.stringify({w: img.naturalWidth, src: img.getAttribute('src').slice(0, 30)});
+                """, contentWorld: .page) as? String
+            if let json, let o = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
+                width = o["w"] as? Int ?? 0
+                src = o["src"] as? String ?? ""
+                break
+            }
+        }
+        XCTAssertEqual(width, 2, "local image blocked or missing in export (src: \(src))")
+    }
+
     /// A theme change while no diagram is on screen must still reach the next
     /// diagram drawn.
     func test_mermaidPicksUpThemeChangedWhileNoDiagramShown() async throws {
@@ -227,5 +363,161 @@ final class WebRendererTests: XCTestCase {
         let ids = result?["ids"] as? [String] ?? []
         XCTAssertEqual(ids.count, 2)
         XCTAssertFalse(ids.contains("toast") || ids.contains("content") || ids.contains(""), "\(ids)")
+    }
+
+    /// Form controls shadow their form's own members by name, so the strip
+    /// passes must not call methods through a document element.
+    func test_formControlsCannotShieldClobberingOrForgedStamps() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        let poison = """
+            <form name="x"><input name="hasAttribute"><input name="getAttribute"><input name="removeAttribute"></form>
+            <form data-line="0" data-line-end="9"><input name="attributes"><input name="getAttributeNames"></form>
+            <img name="getElementById" alt="a">
+
+            text
+            """
+        try await renderer.render(source: poison, fileName: "f.md", readOnly: false)
+        try await renderer.render(source: poison + "\n\nagain\n", fileName: "f.md", readOnly: false)
+        let probe = try await renderer.webView.evaluateJavaScript("""
+            JSON.stringify({gebi: typeof document.getElementById,
+                            forged: Element.prototype.querySelectorAll.call(document.documentElement,
+                                '#content form[data-line], #content form[data-line-end]').length,
+                            again: Element.prototype.querySelector.call(document.documentElement, '#content').textContent.includes('again')})
+            """) as? String ?? ""
+        XCTAssertTrue(probe.contains("\"gebi\":\"function\""), probe)
+        XCTAssertTrue(probe.contains("\"forged\":0"), probe)
+        XCTAssertTrue(probe.contains("\"again\":true"), probe)
+    }
+
+    /// Every stamp render-core emits must survive `dropForgedStamps`, or Quick
+    /// Edit and line jumps silently lose that block.
+    func test_genuineStampsAllSurviveTheForgeryFilter() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let sample = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("fixtures/sample.md")
+        let source = try String(contentsOf: sample, encoding: .utf8)
+        let renderer = WebRenderer(docRoot: sample.deletingLastPathComponent(), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        try await renderer.render(source: source, fileName: "sample.md", readOnly: false)
+        // Render the same body through an identical renderer with a known key:
+        // every stamp it emits must still be on the page after the filter.
+        let counts = try await renderer.webView.callAsyncJavaScript("""
+            const core = window.markeeRenderCore;
+            const md = core.createRenderer({
+                markdownit: window.markdownit, footnote: window.markdownitFootnote || window.markdownItFootnote,
+                deflist: window.markdownitDeflist || window.markdownItDeflist,
+                attrs: window.markdownItAttrs || window.markdownitAttrs,
+                taskLists: window.markdownitTaskLists || window.markdownItTaskLists, hljs: window.hljs });
+            const fm = core.stripFrontMatter(src);
+            const env = { wikiIndex: {}, lineOffset: fm.lineCount, stampKey: 'K' };
+            const html = md.renderer.render(md.parse(fm.body, env), md.options, env);
+            const emitted = (html.match(/ data-markee-stamp="K"/g) || []).length;
+            const kept = document.querySelectorAll('#content [data-line][data-line-end]').length;
+            return JSON.stringify({emitted, kept});
+            """, arguments: ["src": source], contentWorld: .page) as? String ?? ""
+        let obj = try JSONSerialization.jsonObject(with: Data(counts.utf8)) as? [String: Int] ?? [:]
+        XCTAssertGreaterThan(obj["emitted"] ?? 0, 10, counts)
+        XCTAssertEqual(obj["kept"], obj["emitted"], "genuine stamps dropped by dropForgedStamps: \(counts)")
+    }
+
+    /// Raw HTML named after a Document built-in (`<img name="getElementById">`,
+    /// `<form name="body">`) must not clobber `document`: it broke every later
+    /// render until the window was reopened.
+    func test_rawHtmlNamesCannotClobberDocument() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        let poison = """
+            <img name="getElementById" alt="a">
+            <img name="querySelector" alt="b">
+            <form name="body"></form>
+            <img name="logo" id="documentElement" alt="c">
+            <img name="logo2" alt="d"> <a name="legacy">x</a>
+            <object id="getElementsByTagName"></object>
+            <iframe name="createElement"></iframe>
+            <embed name="createTextNode">
+            <img id="title" alt="e">
+
+            text
+            """
+        try await renderer.render(source: poison, fileName: "p.md", readOnly: false)
+        let probe = try await renderer.webView.evaluateJavaScript("""
+            JSON.stringify({gebi: typeof document.getElementById, qs: typeof document.querySelector,
+                            body: String(document.body && document.body.tagName),
+                            root: String(document.documentElement && document.documentElement.tagName),
+                            logo: !!Element.prototype.querySelector.call(document.documentElement, '#content img[name="logo2"]'),
+                            legacy: !!Element.prototype.querySelector.call(document.documentElement, '#content a[name="legacy"]'),
+                            gebtn: typeof document.getElementsByTagName, ce: typeof document.createElement,
+                            ctn: typeof document.createTextNode,
+                            titleId: !!Element.prototype.querySelector.call(document.documentElement, '#content img#title')})
+            """) as? String
+        let result = try JSONSerialization.jsonObject(with: Data((probe ?? "{}").utf8)) as? [String: Any]
+        XCTAssertEqual(result?["gebi"] as? String, "function")
+        XCTAssertEqual(result?["qs"] as? String, "function")
+        XCTAssertEqual(result?["body"] as? String, "BODY")
+        XCTAssertEqual(result?["root"] as? String, "HTML")
+        XCTAssertEqual(result?["logo"] as? Bool, true, "a harmless img name is kept")
+        XCTAssertEqual(result?["legacy"] as? Bool, true, "<a name> anchors are kept")
+        XCTAssertEqual(result?["gebtn"] as? String, "function", "<object id> can't clobber")
+        XCTAssertEqual(result?["ce"] as? String, "function", "<iframe name> can't clobber")
+        XCTAssertEqual(result?["ctn"] as? String, "function", "<embed name> can't clobber")
+        XCTAssertEqual(result?["titleId"] as? Bool, true, "an unnamed <img> keeps its id")
+
+        try await renderer.render(source: "# Fixed\n", fileName: "p.md", readOnly: false)
+        let heading = try await renderer.webView.evaluateJavaScript(
+            "Element.prototype.querySelector.call(document.documentElement, '#content h1')?.textContent ?? ''") as? String
+        XCTAssertEqual(heading, "Fixed")
+    }
+
+    /// A document's `<meta http-equiv="refresh">` must not reload or replace
+    /// the template: Quick Look renders once, so a reload leaves a blank card.
+    func test_metaRefreshCannotBlankThePreview() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        for meta in ["<meta http-equiv=\"refresh\" content=\"0\">",
+                     "<meta http-equiv=\"refresh\" content=\"0;url=https://example.com\">",
+                     "<meta http-equiv=\"refresh\" content=\"0;url=markee-app://app/template.html\">"] {
+            let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+            try await renderer.loadTemplate()
+            try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+            try await renderer.render(source: "# Survives\n\n\(meta)\n\nbody text\n",
+                                      fileName: "r.md", readOnly: true)
+            _ = try await renderer.webView.evaluateJavaScript("window.__markeeProbe = 1; true")
+            try await Task.sleep(for: .milliseconds(1500))
+            let probe = try await renderer.webView.evaluateJavaScript("""
+                JSON.stringify({probe: window.__markeeProbe === 1,
+                                url: location.href,
+                                h1: document.querySelector('#content h1')?.textContent ?? ''})
+                """) as? String
+            let result = try JSONSerialization.jsonObject(with: Data((probe ?? "{}").utf8)) as? [String: Any]
+            XCTAssertEqual(result?["url"] as? String, "markee-app://app/template.html", meta)
+            XCTAssertEqual(result?["probe"] as? Bool, true, "template reloaded: \(meta)")
+            XCTAssertEqual(result?["h1"] as? String, "Survives", meta)
+        }
     }
 }

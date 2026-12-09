@@ -294,6 +294,7 @@
         }
 
         article.innerHTML = html;
+        dropClobberingNames(article);
         dropForgedStamps(article, stampKey);
 
         // Document stats for the native word-count pill — computed here, before
@@ -646,6 +647,30 @@
         return css;
     }
 
+    // Document named properties override its built-ins: raw `<img
+    // name="getElementById">` or `<form name="body">` turned document.* into
+    // that element and broke every later render. Captured at load, so a
+    // clobbered `document` can't vouch for itself. An <img> is exposed by id
+    // only when it also has a name, so `img[name]` covers that case.
+    const DOC_PROTO = Object.getPrototypeOf(document);
+    const NAMED_SELECTOR = "embed[name], form[name], iframe[name], img[name], object[name], object[id]";
+    const clobbers = (v) => v in DOC_PROTO || v === "location";
+    // A <form>'s controls shadow its own members by name (`<input
+    // name="getAttribute">`), so document elements are only ever handled
+    // through these, captured at load.
+    const EL = Element.prototype;
+    const hasAttr = (e, n) => EL.hasAttribute.call(e, n);
+    const getAttr = (e, n) => EL.getAttribute.call(e, n);
+    const removeAttr = (e, n) => EL.removeAttribute.call(e, n);
+    const attrNames = (e) => EL.getAttributeNames.call(e);
+    function dropClobberingNames(root) {
+        root.querySelectorAll(NAMED_SELECTOR).forEach((e) => {
+            ["name", "id"].forEach((a) => {
+                if (hasAttr(e, a) && clobbers(getAttr(e, a))) removeAttr(e, a);
+            });
+        });
+    }
+
     function newStampKey() {
         const bytes = new Uint8Array(16);
         if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
@@ -656,13 +681,18 @@
     // Raw HTML can carry its own data-line / data-line-end, which task
     // write-back and Quick Edit would follow. Only stamps that carry this
     // render's key came from render-core's token maps.
+    // Names are matched case-insensitively: attribute-name case only folds for
+    // HTML elements, not foreign (SVG/MathML) content.
+    const STAMP_ATTR = core.STAMP_ATTR;
     function dropForgedStamps(root, key) {
-        root.querySelectorAll("[data-line],[data-line-end],[data-markee-stamp]").forEach((e) => {
-            if (e.getAttribute("data-markee-stamp") !== key) {
-                e.removeAttribute("data-line");
-                e.removeAttribute("data-line-end");
-            }
-            e.removeAttribute("data-markee-stamp");
+        root.querySelectorAll("*").forEach((e) => {
+            const names = attrNames(e).filter((n) => STAMP_ATTR.test(n));
+            if (!names.length) return;
+            const genuine = names.length === 3 && getAttr(e, "data-markee-stamp") === key &&
+                hasAttr(e, "data-line") && hasAttr(e, "data-line-end");
+            names.forEach((n) => {
+                if (!genuine || n === "data-markee-stamp") removeAttr(e, n);
+            });
         });
     }
 
@@ -670,6 +700,10 @@
     function unwrapHtmlBlocks(root) {
         root.querySelectorAll(".markee-html-block").forEach((e) => e.replaceWith(...e.childNodes));
     }
+
+    // `file:`: images the export couldn't inline stay relative to the file.
+    const EXPORT_CSP = "default-src 'none'; img-src data: file: https: http:; style-src 'unsafe-inline'; " +
+        "font-src data:; media-src data: file: https:; form-action 'none'; base-uri 'none'";
 
     async function exportStandalone() {
         const article = document.getElementById("content");
@@ -721,10 +755,13 @@
             cssParts.push(media && media !== "all" ? `@media ${media} {\n${css}\n}` : css);
         }
 
-        // Build standalone HTML
+        // The export leaves template.html's CSP behind, and the raw HTML it
+        // carries would run wherever the file is opened. Nothing in it needs
+        // script: styles are inline, fonts and local images are data: URLs.
         const head = `<!doctype html>
 <html lang="en" data-theme="light">
 <head>
+<meta http-equiv="Content-Security-Policy" content="${EXPORT_CSP}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(currentFileName || "Markee export")}</title>
