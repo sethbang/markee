@@ -112,3 +112,7 @@ test("keeps a leading BOM as the real U+FEFF character", () => {
 test("front matter with a ... closer is kept verbatim", () => {
     assert.equal(r("---\na: 1\n...\nwrapped\nline\n"), "---\na: 1\n...\nwrapped line\n");
 });
+
+test("a leading thematic break is reflowed as body, not kept as front matter", () => {
+    assert.equal(r("---\n\nwrapped\nline\n\n---\n"), "---\n\nwrapped line\n\n---\n");
+});

@@ -10,6 +10,16 @@ All notable changes to Markee are documented here. Format roughly follows
 - Updated bundled markdown-it to 15.0.3, fixing two quadratic-time parsing
   slowdowns a crafted document could trigger (GHSA-vfgh-jcmw-g37q,
   GHSA-gfr2-rv44-r23c).
+- Exported HTML now carries its own Content Security Policy, so scripts,
+  event handlers, `javascript:` links and forms in a document's raw HTML stay
+  inert in the exported file, as they already are in the preview.
+- Links to SVG images, playlists (`.m3u`/`.m3u8`/`.pls`) and CSV/TSV files
+  now reveal the file in Finder instead of opening it in its default app,
+  which could run embedded script, fetch remote URLs or evaluate spreadsheet
+  formulas.
+- A Markdown attribute block with mixed-case names such as `{data-Line=0}`
+  can no longer change the source range Quick Edit opens or where the outline
+  and Open in Editor jump to.
 
 ### Fixed
 - Ticking a checkbox in a file with a stray old-Mac line ending (a lone CR)
@@ -40,6 +50,16 @@ All notable changes to Markee are documented here. Format roughly follows
 - With a Quick Edit open, clicking a checkbox whose line changed in another
   editor now snaps the box back right away instead of showing the wrong
   state until the edit closes.
+- A Markdown file containing `<meta http-equiv="refresh">` no longer leaves
+  its Quick Look preview blank.
+- Raw HTML whose `name` matches a page built-in (such as
+  `<img name="getElementById">`) no longer breaks the preview until the
+  window is reopened.
+- A note that opens with a horizontal rule (`---` then a blank line) no
+  longer hides everything up to its next `---` as front matter.
+- Code fences in a language the highlighter doesn't recognise (such as `dot`
+  or `log`) now show as plain text instead of being coloured as some other
+  language, and large unlabelled code blocks no longer slow down every save.
 
 ### Changed
 - The Quick Edit discard prompt names the file, makes Keep Editing the

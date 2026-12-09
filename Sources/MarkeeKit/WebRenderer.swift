@@ -17,6 +17,9 @@ public final class WebRenderer: NSObject, WKScriptMessageHandler, WKNavigationDe
     private let bundleHandler: BundleSchemeHandler
     private let docHandler: DocSchemeHandler
     private var isReady = false
+    /// Set only by `loadTemplate`, so a document's `<meta http-equiv=refresh>`
+    /// can't reload the template and leave a one-shot preview blank.
+    private var expectsTemplateLoad = false
 
     /// - Parameters:
     ///   - docRoot: directory the document lives in; relative
@@ -71,6 +74,7 @@ public final class WebRenderer: NSObject, WKScriptMessageHandler, WKNavigationDe
         components.host = "app"
         components.path = "/template.html"
         guard let url = components.url else { return }
+        expectsTemplateLoad = true
         webView.load(URLRequest(url: url))
     }
 
@@ -110,17 +114,21 @@ public final class WebRenderer: NSObject, WKScriptMessageHandler, WKNavigationDe
         guard ok else { throw RenderError() }
     }
 
-    /// The main frame only ever holds the template; link clicks in a Quick Look
-    /// preview go nowhere rather than replacing it.
+    /// The main frame only ever holds the template, loaded once; link clicks
+    /// and reloads in a Quick Look preview go nowhere rather than replacing it.
     public func webView(_ webView: WKWebView,
                         decidePolicyFor navigationAction: WKNavigationAction,
                         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        guard isMainFrame else {
+            decisionHandler(url.scheme == "about" ? .allow : .cancel); return
+        }
         let isTemplate = url.scheme == BundleSchemeHandler.scheme && url.host == "app"
             && url.path == "/template.html" && navigationAction.navigationType != .linkActivated
-        decisionHandler(isMainFrame ? (isTemplate ? .allow : .cancel)
-                                    : (url.scheme == "about" ? .allow : .cancel))
+        let allow = isTemplate && expectsTemplateLoad
+        expectsTemplateLoad = false
+        decisionHandler(allow ? .allow : .cancel)
     }
 
     public func userContentController(_ userContentController: WKUserContentController,

@@ -213,6 +213,21 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `.js`). `markdown-it-attrs` runs with an `allowedAttributes` allowlist; an
   unrestricted attrs plugin emits `on*` attributes regardless of `html: true`.
   `WebRendererTests.test_templateCSPBlocksDocumentScriptButRenders` covers both.
+  Exported HTML is a second boundary: `exportStandalone` writes `EXPORT_CSP`
+  (`app.js`) as a `<meta>` CSP with `default-src 'none'`, no `script-src`,
+  and `base-uri`/`form-action 'none'`. Never loosen its script/form/base
+  rules; anything the export emits must fit it (no inline script for
+  KaTeX/Mermaid, fonts only as `data:` URLs). `img-src`/`media-src` allow
+  `file:` because local images the export can't inline (its cross-origin
+  fetch of `markee-doc:` fails) stay relative to the exported file.
+  `test_exportCarriesScriptBlockingCSP` and
+  `test_exportedLocalImageStillLoadsBesideTheFile` cover it.
+  Raw HTML can also clobber `document.*` through named elements (`<img
+  name=getElementById>`, `<form name=body>`, `<object id=…>`):
+  `dropClobberingNames` (checked against `DOC_PROTO`, captured at script
+  load) must run immediately after any `innerHTML` insertion of rendered
+  document HTML, before any `document` lookup.
+  `test_rawHtmlNamesCannotClobberDocument` covers it.
 - **The main frame only ever holds `template.html`** (`NavigationPolicy`). Any
   other main-frame load would replace the preview and inherit the bridge.
   `#fragment` links resolve against `<base href>` (the doc's directory), so

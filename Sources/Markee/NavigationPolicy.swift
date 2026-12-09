@@ -62,8 +62,12 @@ enum NavigationPolicy {
     static func isSafeToOpen(_ fileURL: URL) -> Bool {
         guard let type = UTType(filenameExtension: fileURL.pathExtension) else { return false }
         let safe: [UTType] = [.image, .pdf, .audiovisualContent, .plainText]
+        // SVG can carry script when a browser is its handler, playlists can
+        // reference remote URLs, and delimited text invites spreadsheet
+        // formula injection.
+        let risky: [UTType] = [.svg, .executable, .sourceCode, .playlist, .m3uPlaylist,
+                               .commaSeparatedText, .tabSeparatedText]
         return safe.contains { type.conforms(to: $0) }
-            && !type.conforms(to: .sourceCode)
-            && !type.conforms(to: .executable)
+            && !risky.contains { type.conforms(to: $0) }
     }
 }
