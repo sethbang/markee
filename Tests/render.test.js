@@ -9,6 +9,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { assertNearLinear } = require("./support/scaling.js");
 
 const ROOT = path.join(__dirname, "..");
 const VENDOR = path.join(ROOT, "Resources", "web", "vendor", "markdown-it");
@@ -371,10 +372,9 @@ test("list inside a blockquote excludes the quote-only separator line", () => {
     assert.match(html, /<ul data-line="0" data-line-end="2"/);
 });
 
-test("isSelfContainedHtml stays fast on in-cap unterminated tags and rejects oversized input", () => {
-    const t = Date.now();
+test("isSelfContainedHtml scales linearly on in-cap unterminated tags and rejects oversized input", () => {
+    assertNearLinear((k) => "<a ".repeat(7500 * k), isSelfContainedHtml);
     assert.equal(isSelfContainedHtml("<a ".repeat(30000)), false);
-    assert.ok(Date.now() - t < 500, "took " + (Date.now() - t) + "ms");
     assert.equal(isSelfContainedHtml("<a href=x>y</a>"), true);
     assert.equal(isSelfContainedHtml("<div>" + "x".repeat(100001) + "</div>"), false);
 });
@@ -494,11 +494,11 @@ test("a list keeps its nested quote's empty line; an item drops its own quote's"
     assert.match(sibling, /<li data-line="1" data-line-end="2"/);
 });
 
-test("many open tags between paragraphs stay fast", () => {
-    const src = "<span>\n\npara\n\n".repeat(5000) + "<div>y</div>\n";
-    const t = Date.now();
-    const html = buildNodeRenderer().render(src);
-    assert.ok(Date.now() - t < 2000, "took " + (Date.now() - t) + "ms");
+test("many open tags between paragraphs scale linearly", () => {
+    const md = buildNodeRenderer();
+    const src = (k) => "<span>\n\npara\n\n".repeat(2500 * k) + "<div>y</div>\n";
+    assertNearLinear(src, (s) => md.render(s));
+    const html = md.render(src(4));
     assert.ok(!html.includes("markee-html-block"));
 });
 
