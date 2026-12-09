@@ -117,6 +117,7 @@ final class SettingsStore: ObservableObject {
         set {
             let value = EditorLauncher.isSafeEditorName(newValue) ? newValue : ""
             defaults.set(value, forKey: Key.editor)
+            EditorLauncher.invalidateMissing()
             broadcast()
         }
     }

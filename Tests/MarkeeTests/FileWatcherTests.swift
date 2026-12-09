@@ -109,6 +109,46 @@ final class FileWatcherTests: XCTestCase {
         wait(for: [expectation], timeout: 3.0)
     }
 
+    /// A path that exists but can't be opened backs off instead of spinning:
+    /// at most one change fires (when the watcher gives up on a quick
+    /// recovery), and it recovers and fires once the file is readable again.
+    func test_unreadableFileBacksOffThenRecovers() throws {
+        let file = tempDir.appendingPathComponent("locked.md")
+        try "x\n".write(to: file, atomically: false, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path) }
+        XCTAssertLessThan(open(file.path, O_EVTONLY), 0, "test needs open(O_EVTONLY) to fail")
+
+        var fires = 0
+        var recovered: XCTestExpectation?
+        let watcher = FileWatcher(url: file, onChange: {
+            fires += 1
+            recovered?.fulfill()
+        })
+        defer { watcher.cancel() }
+
+        let window = XCTestExpectation(description: "bounded observation window")
+        window.isInverted = true
+        wait(for: [window], timeout: 1.5)
+        XCTAssertLessThanOrEqual(fires, 1, "watcher fired \(fires) times for an unreadable file")
+
+        // Under load the single give-up fire can land after the window; wait
+        // for it so it can't stand in for the recovery fire below.
+        let deadline = Date().addingTimeInterval(5)
+        while fires == 0, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertEqual(fires, 1, "expected exactly one give-up fire")
+        let firesBeforeRecovery = fires
+
+        let back = XCTestExpectation(description: "change fired after becoming readable")
+        back.assertForOverFulfill = false
+        recovered = back
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        wait(for: [back], timeout: 5)
+        XCTAssertGreaterThan(fires, firesBeforeRecovery)
+    }
+
     /// Cancel must be safe to call multiple times and after deinit.
     func test_cancelIsIdempotent() throws {
         let file = tempDir.appendingPathComponent("d.md")

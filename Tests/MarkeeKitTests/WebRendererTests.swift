@@ -258,8 +258,9 @@ final class WebRendererTests: XCTestCase {
         XCTAssertEqual(probe["img"] as? Bool, true, "\(probe)")
     }
 
-    /// A local image must still show when the exported file is opened beside
-    /// it: the export's CSP must not block what the export leaves relative.
+    /// Local images are inlined as data: URLs. One the export can't inline
+    /// (not served as an image, so no CORS) stays relative and must still show
+    /// beside the exported file: the export's CSP must allow `file:`.
     func test_exportedLocalImageStillLoadsBesideTheFile() async throws {
         let webRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -272,32 +273,36 @@ final class WebRendererTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8DwnwEJMCIAAD8gBP1g0Q8VAAAAAElFTkSuQmCC")!
         try png.write(to: dir.appendingPathComponent("pic.png"))
+        try png.write(to: dir.appendingPathComponent("raw.bin"))
         let renderer = WebRenderer(docRoot: dir, webRoot: webRoot)
         try await renderer.loadTemplate()
         try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
-        try await renderer.render(source: "# I\n\n![p](pic.png)\n", fileName: "i.md", readOnly: true)
+        try await renderer.render(source: "# I\n\n![p](pic.png) ![q](raw.bin)\n", fileName: "i.md", readOnly: true)
         let html = try await renderer.webView.callAsyncJavaScript(
             "return await window.markee.exportStandalone();", contentWorld: .page) as? String ?? ""
         let out = dir.appendingPathComponent("i.html")
         try html.write(to: out, atomically: true, encoding: .utf8)
         let viewer = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
         viewer.loadFileURL(out, allowingReadAccessTo: dir)
-        var width = 0
-        var src = ""
+        var images: [String: [String: Any]] = [:]
         for _ in 0..<50 {
             try await Task.sleep(for: .milliseconds(100))
             let json = try? await viewer.callAsyncJavaScript("""
-                const img = document.querySelector('img[alt="p"]');
-                if (document.readyState !== 'complete' || !img || !img.complete) return null;
-                return JSON.stringify({w: img.naturalWidth, src: img.getAttribute('src').slice(0, 30)});
+                const imgs = Array.from(document.querySelectorAll('img[alt]'));
+                if (document.readyState !== 'complete' || imgs.length < 2 || imgs.some((i) => !i.complete)) return null;
+                return JSON.stringify(Object.fromEntries(imgs.map((i) =>
+                    [i.alt, {w: i.naturalWidth, src: i.getAttribute('src').slice(0, 30)}])));
                 """, contentWorld: .page) as? String
-            if let json, let o = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
-                width = o["w"] as? Int ?? 0
-                src = o["src"] as? String ?? ""
+            if let json, let o = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: [String: Any]] {
+                images = o
                 break
             }
         }
-        XCTAssertEqual(width, 2, "local image blocked or missing in export (src: \(src))")
+        let p = images["p"] ?? [:], q = images["q"] ?? [:]
+        XCTAssertEqual(p["w"] as? Int, 2, "local image blocked or missing in export: \(images)")
+        XCTAssertTrue((p["src"] as? String ?? "").hasPrefix("data:image/"), "local image not inlined in export: \(images)")
+        XCTAssertEqual(q["src"] as? String, "raw.bin", "non-image response inlined: \(images)")
+        XCTAssertEqual(q["w"] as? Int, 2, "relative image blocked in export: \(images)")
     }
 
     /// A theme change while no diagram is on screen must still reach the next
@@ -433,6 +438,69 @@ final class WebRendererTests: XCTestCase {
         let obj = try JSONSerialization.jsonObject(with: Data(counts.utf8)) as? [String: Int] ?? [:]
         XCTAssertGreaterThan(obj["emitted"] ?? 0, 10, counts)
         XCTAssertEqual(obj["kept"], obj["emitted"], "genuine stamps dropped by dropForgedStamps: \(counts)")
+    }
+
+    /// Range responses are clamped to `maxRangeBytes` (8 MB); WebKit's media
+    /// loader must still load and seek past that clamp in a large local file.
+    func test_largeLocalAudioLoadsAndSeeksPastTheRangeCap() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // 8 kHz mono 8-bit PCM: 40 MB (5,243 s) is past both the 8 MB range
+        // clamp and this renderer's 32 MB whole-file cap, so it only plays
+        // through ranges.
+        let samples = 40 * 1024 * 1024
+        var wav = Data("RIFF".utf8)
+        func le32(_ v: Int) -> Data { withUnsafeBytes(of: UInt32(v).littleEndian) { Data($0) } }
+        func le16(_ v: Int) -> Data { withUnsafeBytes(of: UInt16(v).littleEndian) { Data($0) } }
+        wav += le32(36 + samples) + Data("WAVEfmt ".utf8) + le32(16) + le16(1) + le16(1)
+        wav += le32(8000) + le32(8000) + le16(1) + le16(8) + Data("data".utf8) + le32(samples)
+        wav += Data(repeating: 0x80, count: samples)
+        try wav.write(to: dir.appendingPathComponent("a.wav"))
+
+        let renderer = WebRenderer(docRoot: dir, webRoot: webRoot)
+        // WebKit defers media loads in a web view that isn't in a window.
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 400, height: 300),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = renderer.webView
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        try await renderer.render(source: "# A\n\n<audio id=\"au\" src=\"a.wav\" preload=\"auto\"></audio>\n",
+                                  fileName: "a.md", readOnly: false)
+        let result = try await renderer.webView.callAsyncJavaScript("""
+            const a = document.getElementById('au');
+            const wait = (ev) => new Promise((res, rej) => {
+                const t = setTimeout(() => rej(new Error('timeout ' + ev + ' err=' + (a.error && a.error.code))), 15000);
+                a.addEventListener(ev, () => { clearTimeout(t); res(); }, { once: true });
+                a.addEventListener('error', () => { clearTimeout(t); rej(new Error('media error ' + (a.error && a.error.code))); }, { once: true });
+            });
+            if (a.readyState < 1) await wait('loadedmetadata');
+            const duration = a.duration;
+            const seekableEnd = () => a.seekable.length ? a.seekable.end(a.seekable.length - 1) : 0;
+            for (let i = 0; i < 100 && seekableEnd() < 5000; i++) await new Promise((r) => setTimeout(r, 100));
+            const sk = seekableEnd();
+            // Offscreen, WebKit now and then snaps a first seek back to 0 (as
+            // often with an unclamped handler), so allow a second attempt.
+            for (let i = 0; i < 2 && a.currentTime < 4900; i++) {
+                const seeked = wait('seeked');
+                a.currentTime = 5000;
+                await seeked;
+            }
+            if (a.readyState < 2) await wait('canplay');
+            return JSON.stringify({duration, sk, time: a.currentTime, ready: a.readyState});
+            """, arguments: [:], contentWorld: .page) as? String ?? ""
+        let obj = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Double] ?? [:]
+        XCTAssertEqual(obj["duration"] ?? 0, 5242.88, accuracy: 1, result)
+        XCTAssertGreaterThan(obj["time"] ?? 0, 4900, result)
+        XCTAssertGreaterThanOrEqual(obj["ready"] ?? 0, 2, result)
     }
 
     /// Raw HTML named after a Document built-in (`<img name="getElementById">`,

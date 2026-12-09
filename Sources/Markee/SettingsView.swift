@@ -51,6 +51,7 @@ private struct GeneralSettingsView: View {
         }
         .onAppear {
             editorText = store.editorOverride
+            EditorLauncher.invalidateMissing()
             EditorLauncher.availableEditors { installedEditors = $0 }
         }
         .onChange(of: store.editorOverride) { editorText = $0 }

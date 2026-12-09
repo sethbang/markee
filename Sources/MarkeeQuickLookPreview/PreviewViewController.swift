@@ -29,10 +29,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController {
                 // Bounded: a template that never posts `ready` (broken bundle,
                 // JS throw before setup) must fail over to the system preview.
                 try await withTimeout(seconds: 10) { try await renderer.waitUntilReady() }
-                let source = try readFileWithFallback(at: url)
-                try await renderer.render(source: source,
-                                          fileName: url.lastPathComponent,
-                                          readOnly: true)
+                try await renderQuickLookPreview(of: url) { @MainActor source in
+                    try await renderer.render(source: source,
+                                              fileName: url.lastPathComponent,
+                                              readOnly: true)
+                }
                 handler(nil)
             } catch {
                 handler(error)

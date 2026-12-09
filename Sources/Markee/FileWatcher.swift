@@ -41,37 +41,46 @@ final class FileWatcher {
     }
 
     private func attach() {
-        queue.async { [weak self] in
-            guard let self else { return }
-            // Only release the previous source — do NOT cancel pending reattach
-            // or debounce work items; the caller may have just scheduled them.
-            self.releaseSource()
-            let descriptor = open(self.url.path, O_EVTONLY)
-            guard descriptor >= 0 else {
-                self.scheduleReattach()
-                return
-            }
-            let s = DispatchSource.makeFileSystemObjectSource(
-                fileDescriptor: descriptor,
-                eventMask: [.write, .extend, .delete, .rename, .revoke, .attrib],
-                queue: self.queue
-            )
-            s.setEventHandler { [weak self] in
-                guard let self, let src = self.source else { return }
-                let flags = src.data
-                if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke) {
-                    // File gone — re-attach to the path after a brief debounce.
-                    self.scheduleReattach()
-                } else {
-                    self.debouncedFire()
-                }
-            }
-            s.setCancelHandler { [fd = descriptor] in
-                if fd >= 0 { close(fd) }
-            }
-            self.source = s
-            s.resume()
+        queue.async { [weak self] in self?.attachNow(retry: nil) }
+    }
+
+    /// Runs on `queue`. `retry` is the reattach attempt that led here (nil for
+    /// the initial attach): a failed open carries it forward so an existing
+    /// but unopenable file backs off like a missing one instead of spinning,
+    /// and a change fires only once the reattach succeeds — or once, when the
+    /// open has kept failing long enough that the page should show the error.
+    private func attachNow(retry: Int?) {
+        // Only release the previous source — do NOT cancel pending reattach
+        // or debounce work items; the caller may have just scheduled them.
+        self.releaseSource()
+        let descriptor = open(self.url.path, O_EVTONLY)
+        guard descriptor >= 0 else {
+            let next = (retry ?? -1) + 1
+            if next == Self.missingReportAttempt { self.debouncedFire() }
+            self.scheduleReattach(attempt: next)
+            return
         }
+        let s = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor,
+            eventMask: [.write, .extend, .delete, .rename, .revoke, .attrib],
+            queue: self.queue
+        )
+        s.setEventHandler { [weak self] in
+            guard let self, let src = self.source else { return }
+            let flags = src.data
+            if flags.contains(.delete) || flags.contains(.rename) || flags.contains(.revoke) {
+                // File gone — re-attach to the path after a brief debounce.
+                self.scheduleReattach()
+            } else {
+                self.debouncedFire()
+            }
+        }
+        s.setCancelHandler { [fd = descriptor] in
+            if fd >= 0 { close(fd) }
+        }
+        self.source = s
+        s.resume()
+        if retry != nil { self.debouncedFire() }
     }
 
     /// Attempts after which a still-missing file is reported (~1 s in).
@@ -82,8 +91,7 @@ final class FileWatcher {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             if FileManager.default.fileExists(atPath: self.url.path) {
-                self.attach()
-                self.debouncedFire()
+                self.attachNow(retry: attempt)
             } else {
                 if attempt + 1 == Self.missingReportAttempt, let onMissing = self.onMissing {
                     DispatchQueue.main.async { onMissing() }
