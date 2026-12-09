@@ -59,8 +59,6 @@ fetch "https://cdn.jsdelivr.net/npm/katex@${KATEX_VER}/dist/katex.min.css" \
     "$VENDOR/katex/katex.min.css"
 fetch "https://cdn.jsdelivr.net/npm/katex@${KATEX_VER}/dist/katex.min.js" \
     "$VENDOR/katex/katex.min.js"
-fetch "https://cdn.jsdelivr.net/npm/katex@${KATEX_VER}/dist/contrib/auto-render.min.js" \
-    "$VENDOR/katex/auto-render.min.js"
 
 # KaTeX fonts — the CSS references these via relative paths (../fonts/)
 # Our scheme handler serves vendor/katex/fonts/ from markee-app://app/vendor/katex/fonts/

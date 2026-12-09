@@ -91,3 +91,16 @@ test("[[Note#Heading]] fragment parse leaves the rest of the document untouched"
     assert.equal(withFragment.replace("#setup-macos", ""), plain);
     assert.match(full.render("[[Note#Title {.x}]]", env()), /href="markee-doc:\/\/doc\/Note\.md#title-x"/);
 });
+
+// The heading's DOM text holds the TeX without its delimiters (KaTeX runs
+// after ids are assigned), so the fragment slugs math the same way.
+test("[[Note#Heading $x$]] fragment matches the id of a heading with math", () => {
+    const { slugify } = require(path.join(ROOT, "Resources", "web", "util.js"));
+    const r = md();
+    for (const [heading, slug] of [["Heading $x$", "heading-x"], ["Area $a_1 * b$", "area-a_1-b"]]) {
+        const text = r.render("## " + heading, {}).replace(/<[^>]*>/g, "").trim();
+        assert.equal(slugify(text), slug, heading);
+        const href = (r.render("[[Note#" + heading + "]]", { wikiIndex: INDEX }).match(/href="([^"]*)"/) || [])[1];
+        assert.equal(href, "markee-doc://doc/Note.md#" + slug, heading);
+    }
+});

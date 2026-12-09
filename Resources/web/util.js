@@ -131,33 +131,6 @@
         return Math.sqrt(dx * dx + dy * dy) > threshold;
     }
 
-    /**
-     * KaTeX's auto-render treats every `$` as an inline-math delimiter, so a
-     * paragraph holding two currency amounts ("~$127k … ~$350M") gets typeset
-     * as one long math run. Markee's rule: a `$` immediately followed by an
-     * ASCII digit is money, not a delimiter, and is masked out before KaTeX
-     * runs (the caller restores it afterwards).
-     *
-     * `$` adjacent to another `$` is left alone so `$$…$$` display math still
-     * pairs up. The deliberate trade-off: inline math that starts or ends
-     * against a digit (`$5=x$`) no longer renders.
-     */
-    function maskCurrencyDollars(text, mask) {
-        const s = String(text == null ? "" : text);
-        if (s.indexOf("$") === -1) return s;
-        const m = typeof mask === "string" && mask.length ? mask : "\uE000";
-        let out = "";
-        for (let i = 0; i < s.length; i++) {
-            const c = s[i];
-            if (c !== "$") { out += c; continue; }
-            const prev = i > 0 ? s[i - 1] : "";
-            const next = i + 1 < s.length ? s[i + 1] : "";
-            if (prev === "$" || next === "$") { out += c; continue; }
-            out += (next >= "0" && next <= "9") ? m : c;
-        }
-        return out;
-    }
-
     // Takes matchMedia so it is asked per scroll: the system setting can
     // change while a window is open.
     function scrollBehavior(matchMedia) {
@@ -182,7 +155,6 @@
         MARKDOWN_EXTENSIONS, isMarkdownPath,
         slugify, pickActiveHeading, scrollBehavior,
         codeLanguageFromClass, wordCount, readingMinutes,
-        headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle,
-        maskCurrencyDollars
+        headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle
     };
 });

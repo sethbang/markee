@@ -110,6 +110,10 @@ All notable changes to Markee are documented here. Format roughly follows
   `/usr/local/bin` first, which is often missing on Apple Silicon Macs.
 - "Days with Markee" now counts every day you use Markee, not just the days
   it launches.
+- Math renders as written: Markdown no longer alters TeX before KaTeX sees
+  it, so `\\` row breaks in `aligned`/`cases`, `\{…\}`, `\%`, `a*b*c` and
+  `f'(x)` render correctly, and `\\(…\\)` / `\\[…\\]` work. Amounts like $5
+  still stay plain text.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media
@@ -125,6 +129,9 @@ All notable changes to Markee are documented here. Format roughly follows
 - Update prompts show readable release notes and a Release Notes… button.
 
 ### Changed
+- `$ x $` with a space just inside a dollar sign is no longer treated as
+  math, and math inside raw HTML blocks is no longer typeset. A math block
+  can be opened with Quick Edit as "Edit Math".
 - The Quick Edit discard prompt names the file, makes Keep Editing the
   default for Return and Esc, and binds Discard Changes to ⌘D.
 - The right-click menu no longer offers Reload, Open … in New Window or

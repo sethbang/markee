@@ -170,14 +170,14 @@ two Quick Look extensions under `Contents/PlugIns/`.
     `quick-edit.js`), plus the task-toggle, `#fragment` and in-window `.md`-link
     navigation handlers. Exposes `window.markee`.
   - `util.js` — pure helpers (`slugify`, `pickActiveHeading`, find/selection
-    and currency-mask helpers, `scrollBehavior`), UMD so Node can require
+    helpers, `scrollBehavior`), UMD so Node can require
     them for tests. Every `app.js` `scrollIntoView`/`scrollTo` with options
     passes `behavior: scrollBehavior()` so Reduce Motion is honoured
     (`theme.test.js` enforces it)
   - `render-core.js` — markdown-it pipeline construction (`createRenderer`,
     `splitFrontMatter`/`stripFrontMatter`, `escapeHtml`, `isSelfContainedHtml`,
-    the source-range `data-line`/`data-line-end` stamping and the
-    `.markee-html-block` wrapper); UMD so Node snapshot tests can require it
+    the math tokenizer, the source-range `data-line`/`data-line-end` stamping
+    and the `.markee-html-block` wrapper); UMD so Node snapshot tests can require it
   - `quick-edit-core.js` / `quick-edit.js` — Quick Edit: the pure part (UMD,
     Node-tested by `quickedit.test.js`: syntax greying, selection→block
     mapping, context labels, source-line slicing) and the in-place editor that
@@ -415,13 +415,37 @@ two Quick Look extensions under `Contents/PlugIns/`.
   every text node without a "freeze" in it (inline markup splits a paragraph
   into many such nodes). Don't go back to `CSS.highlights.set(name, new
   Highlight(...))` per keystroke.
-- **Currency dollars are masked before KaTeX's auto-render and restored
-  after** (`maskCurrencyDollarsIn` in `app.js`, rule in `util.js`). Auto-render
-  treats every `$` as an inline-math delimiter, so a paragraph with two amounts
-  ("~$127k … ~$350M") was typeset as one math run. A `$` followed by an ASCII
-  digit is money, not a delimiter; `$` next to another `$` is left alone so
-  `$$…$$` still pairs. The restore runs in a `finally` — don't drop it, or a
-  KaTeX throw leaves U+E000 sentinels in the DOM.
+- **Math is tokenized by markdown-it, before inline Markdown parsing**
+  (`mathPlugin` in `render-core.js`), so escapes, emphasis and the typographer
+  never touch TeX (`\\`, `\{`, `\%`, `*`, `'` reach KaTeX as written). Inline
+  rule (before `escape`): `$…$`, `$$…$$`, and the double-backslash `\\(…\\)` /
+  `\\[…\\]` (single-backslash `\(x\)` stays a Markdown escape, as before). A
+  single `$` opens only before a non-space that isn't an ASCII digit (`$5` is
+  money, so "~$127k … ~$350M" stays text) and closes only after a non-space
+  and before a non-digit; `\$` is a literal dollar; `$$` pairs regardless; an
+  unpaired `$$` stays text whole. Closer lookups are memoized per inline
+  parse (`nextCloser`): unclosed openers must not rescan the paragraph.
+  Markdown that starts between an opener and its closer wins over the math
+  (`blockerAt`): a code span, an inline link's `](`, a `[label]` naming a
+  defined reference, a defined footnote `[^n]`, a wiki-link in the index, a
+  complete autolink or HTML tag, or a `*`/`_` run that can only close an
+  emphasis opened before the `$`; so `$PATH` in prose can't swallow a later
+  link or code span. Other brackets and `<` stay TeX (`[0,1]`, `\sqrt[3]`,
+  `\mathbb{Z}[[x]]`). These searches are memoized like `nextCloser`. The
+  inline rule emits only `span.math-inline` / `span.math-display`, never a
+  `<div>` (it would close the `<p>` and break stamp nesting). The block rule
+  (a line opening with `$$` up to the `$$` ending a line, no blank line
+  between, never interrupting a paragraph) emits `div.math-display`, stamped
+  like any range block (`math_block` in `RANGE_TOKENS`; Quick Edit labels it
+  Edit Math). The TeX is the escaped text of the element, delimiters stripped,
+  so heading ids, the outline and `[[Note#Heading $x$]]` fragments (which
+  collect `math_inline` content) see it the same way; app.js's `renderMath`
+  runs `katex.render` on those elements after ids/outline (no `trust`; one
+  `macros` table per render so `\gdef` carries over, as with auto-render), and
+  restores the source with its delimiters if KaTeX is missing or throws
+  (`data-math-delim` marks the `\\(`/`\\[` kinds). KaTeX
+  auto-render is not shipped; don't bring it back (it re-parses rendered
+  prose). Reflow leaves a paragraph verbatim when its math spans lines.
 - **Task items are wrapped in an implicit `<label>`**
   (markdown-it-task-lists `label: true`), so *any* click inside the item
   activates the checkbox. A capture-phase click guard cancels that activation
