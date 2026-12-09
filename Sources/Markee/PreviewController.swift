@@ -190,7 +190,6 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
 
     /// Navigate the current window to a file picked in the tree.
     func openFromTree(_ url: URL) {
-        guard confirmDiscardQuickEdit() else { return }
         pushAndNavigate(to: url, fragment: "")
     }
 
@@ -266,12 +265,13 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         chooseSearchResult(searchResults[searchSelection])
     }
 
+    /// `navigate` asks about an open edit only once the target reads; Keep
+    /// Editing leaves the palette open with the query intact.
     func chooseSearchResult(_ result: WorkspaceSearch.Result) {
-        guard confirmDiscardQuickEdit() else { return }
+        guard pushAndNavigate(to: result.url, fragment: "") != .keptEditing else { return }
         showSearchPalette = false
         searchQuery = ""
         searchResults = []
-        pushAndNavigate(to: result.url, fragment: "")
     }
 
     deinit {
@@ -728,6 +728,9 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         case .readOnly:
             undoTaskClick(line: line, checked: checked, reason: "task-toggle-read-only")
             errorBanner = "Can't toggle task: \(fileURL.lastPathComponent) is read-only."
+        case .missing:
+            undoTaskClick(line: line, checked: checked, reason: "task-toggle-missing")
+            errorBanner = "Can't toggle task: \(fileURL.lastPathComponent) was moved or deleted."
         case .failed(let error):
             undoTaskClick(line: line, checked: checked, reason: "task-toggle-failed")
             errorBanner = "Failed to toggle task: \(error.localizedDescription)"
@@ -746,7 +749,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     }
 
     private enum WriteBackOutcome {
-        case ok, drifted, readOnly, encoding
+        case ok, drifted, readOnly, missing, encoding
         case failed(Error)
     }
 
@@ -757,12 +760,13 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     /// be attempted.
     private func writeBack(beforeWrite: () -> Void = {},
                            _ transform: (String) -> String?) -> WriteBackOutcome {
-        // Replacing the file would succeed even for a read-only file in a
-        // writable folder, so permissions are re-checked rather than left to the write.
-        guard isFileWritable else { return .readOnly }
         // Write through symlinks: replacing the link itself would turn it
         // into a regular file and leave the real target unchanged.
         let target = fileURL.resolvingSymlinksInPath()
+        guard FileManager.default.fileExists(atPath: target.path) else { return .missing }
+        // Replacing the file would succeed even for a read-only file in a
+        // writable folder, so permissions are re-checked rather than left to the write.
+        guard isFileWritable else { return .readOnly }
         do {
             let decoded = try readDecodedFile(at: target)
             guard let newText = transform(decoded.text) else { return .drifted }
@@ -890,7 +894,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         // reached through a symlink.
         let target = workspace.root.appendingPathComponent(
             String(path.drop(while: { $0 == "/" }))).standardizedFileURL
-        guard ["md", "markdown"].contains(target.pathExtension.lowercased()) else {
+        guard MarkdownFile.hasMarkdownExtension(target) else {
             openWorkspaceFile(path: path)
             return
         }
@@ -906,16 +910,34 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         pushAndNavigate(to: target, fragment: fragment)
     }
 
+    private enum NavigationOutcome { case navigated, unreadable, keptEditing }
+
     /// A forward navigation (link, tree, search result): record it, then go.
-    private func pushAndNavigate(to url: URL, fragment: String) {
-        guard confirmDiscardQuickEdit() else { return }
-        history.push(url)
-        navigate(to: url, fragment: fragment)
+    @discardableResult
+    private func pushAndNavigate(to url: URL, fragment: String) -> NavigationOutcome {
+        var next = history
+        next.push(url)
+        return navigate(to: url, fragment: fragment, history: next)
     }
 
     /// Retarget the window's document identity to `url` and re-render. Used by
-    /// link clicks (push) and the back/forward commands (no push).
-    private func navigate(to url: URL, fragment: String) {
+    /// link clicks (push) and the back/forward commands (no push). The target
+    /// is read first: an unreadable one leaves the window, its history and
+    /// any open edit as they were, rather than retitling the old page. Only
+    /// then is the user asked about an open edit, and only after that are
+    /// history, `fileURL` and the watcher committed. Callers pass the new
+    /// history as a value and never ask themselves.
+    @discardableResult
+    private func navigate(to url: URL, fragment: String, history next: NavigationHistory) -> NavigationOutcome {
+        let firstRead: String
+        do {
+            firstRead = try readFileWithFallback(at: url)
+        } catch {
+            errorBanner = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)"
+            return .unreadable
+        }
+        guard confirmDiscardQuickEdit() else { return .keptEditing }
+        history = next
         self.fileURL = url
         lastSelfWrite = nil
         self.pendingScrollTo = fragment
@@ -923,21 +945,30 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         // Keep AppKit's window proxy honest with the navigated document.
         webView.window?.representedURL = url
         startWatching()                       // cancels old watcher, watches new file
+        // Read again now the watcher is armed: the discard alert can stay up
+        // while the target is saved, and the new watcher never sees that.
+        let source = (try? readFileWithFallback(at: url)) ?? firstRead
         UsageTracker.shared.recordDocumentOpened(url)
-        loadFromDisk(reason: "navigate")
+        refreshCanQuickEdit()
+        errorBanner = nil
+        lastGoodSource = source
+        render(source: source)
         objectWillChange.send()               // refresh history-button enablement
+        return .navigated
     }
 
     var canGoBack: Bool { history.canGoBack }
     var canGoForward: Bool { history.canGoForward }
 
     func goBack() {
-        guard history.canGoBack, confirmDiscardQuickEdit(), let url = history.back() else { return }
-        navigate(to: url, fragment: "")
+        var next = history
+        guard let url = next.back() else { return }
+        navigate(to: url, fragment: "", history: next)
     }
     func goForward() {
-        guard history.canGoForward, confirmDiscardQuickEdit(), let url = history.forward() else { return }
-        navigate(to: url, fragment: "")
+        var next = history
+        guard let url = next.forward() else { return }
+        navigate(to: url, fragment: "", history: next)
     }
 
     // MARK: - Quick Edit
@@ -999,6 +1030,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     /// Cleared before the page closes, so the reload here is the only one;
     /// it brings in any disk change paused while the edit was open.
     private func discardQuickEditOnEscape() {
+        guard !askingToDiscard else { return }
         if quickEdit.needsDiscardConfirmation, !askToDiscard() {
             callJS("focusQuickEdit")
             return
@@ -1008,7 +1040,14 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         loadFromDisk(reason: "quick-edit-discarded")
     }
 
+    /// Set while the discard prompt is up, so an Esc that reaches the page
+    /// before the alert takes focus can't stack a second prompt.
+    private var askingToDiscard = false
+
     private func askToDiscard() -> Bool {
+        guard !askingToDiscard else { return false }
+        askingToDiscard = true
+        defer { askingToDiscard = false }
         webView.window?.makeKeyAndOrderFront(nil)
         if let discardPrompt { return discardPrompt() }
         return Self.runDiscardAlert(fileName: fileURL.lastPathComponent)
@@ -1155,6 +1194,9 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         case .readOnly:
             callJS("resolveQuickEdit", ["ok": false, "reason": "write"])
             errorBanner = "Can't save: \(fileURL.lastPathComponent) is read-only."
+        case .missing:
+            callJS("resolveQuickEdit", ["ok": false, "reason": "write"])
+            errorBanner = "Can't save: \(fileURL.lastPathComponent) was moved or deleted."
         case .failed(let error):
             // The page keeps the edit open, and won't re-post open:true.
             quickEdit = previous

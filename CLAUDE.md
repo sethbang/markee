@@ -53,6 +53,8 @@ two Quick Look extensions under `Contents/PlugIns/`.
     the detected encoding + BOM so write-back is byte-compatible)
   - `Timeout.swift`, `ThumbnailLayout.swift` — async-timeout and thumbnail
     page-fit helpers
+  - `MarkdownFile.swift` — the shared Markdown extension set (equal to
+    Info.plist's declared extensions)
 - `Sources/Markee/` — the SwiftUI app
   - `MarkeeApp.swift` — `@main`, `DocumentGroup`, menu commands, CLI installer
   - `MarkdownDocument.swift` — read-only `FileDocument` (no content stored;
@@ -257,7 +259,11 @@ two Quick Look extensions under `Contents/PlugIns/`.
   (`app.js`) as a `<meta>` CSP with `default-src 'none'`, no `script-src`,
   and `base-uri`/`form-action 'none'`. Never loosen its script/form/base
   rules; anything the export emits must fit it (no inline script for
-  KaTeX/Mermaid, fonts only as `data:` URLs). The export inlines local
+  KaTeX/Mermaid, fonts only as `data:` URLs). A CSP can't stop navigation,
+  so `exportStandalone` also strips `<meta http-equiv=refresh>` (covered by
+  `test_exportCarriesScriptBlockingCSP`); keep that in its clean-up loop.
+  Images are inlined up to `EXPORT_IMAGE_LIMITS` (10 MB each, 50 MB total,
+  spent in document order); past those they stay relative. The export inlines local
   images by fetching them cross-origin from `markee-doc:`, which works only
   because `DocFileResponse.read` sends `Access-Control-Allow-Origin` on
   image responses: only when the RESOLVED (post-symlink) file's UTType
@@ -275,7 +281,15 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `dropClobberingNames` (checked against `DOC_PROTO`, captured at script
   load) must run immediately after any `innerHTML` insertion of rendered
   document HTML, before any `document` lookup.
-  `test_rawHtmlNamesCannotClobberDocument` covers it.
+  `test_rawHtmlNamesCannotClobberDocument` covers it. Form controls clobber
+  their `<form>` the same way (`<input name=remove>` shadows `form.remove`),
+  so in `app.js` and `quick-edit.js` any element that can come from the
+  document is handled only through the captured `Element.prototype`/
+  `Node.prototype` helpers (`closestOf`, `matchesOf`, `removeEl`, `getAttr`,
+  `classListOf`, `unwrapEl`, `EL.scrollIntoView.call`), never `el.closest()`
+  or `el.remove()` directly, and event targets are checked with
+  `instanceof Element`, not by duck-typing `.closest`.
+  `test_formControlsCannotBreakPageFeatures` covers it.
 - **The main frame only ever holds `template.html`** (`NavigationPolicy`). Any
   other main-frame load would replace the preview and inherit the bridge.
   `#fragment` links resolve against `<base href>` (the doc's directory), so
@@ -434,11 +448,24 @@ two Quick Look extensions under `Contents/PlugIns/`.
   (`WorkspaceModel.docBase`) so relative images/links resolve correctly while
   `resolveSandboxed` still blocks escape above the root. Widening the root
   enlarges the in-app serving boundary — the nav policy makes no outbound
-  request, and only `.md`/`.markdown` links retarget the window.
+  request, and only links to a Markdown extension retarget the window.
+- **One Markdown extension list.** `MarkdownFile.extensions` (MarkeeKit) is
+  what Swift means by "Markdown" (file tree, search, wiki-index, root
+  inference, link navigation, `text/markdown` MIME); `MARKDOWN_EXTENSIONS` /
+  `isMarkdownPath` in `util.js` is the JS copy `app.js` uses for in-window
+  links. Both must equal Info.plist's `public.filename-extension` list for
+  `net.daringfireball.markdown` (`MarkdownFileTests`, `Tests/util.test.js`);
+  adding an extension means changing all three. Match case-insensitively.
 - **Navigation re-renders in place; it never reloads `template.html`.** Swift
   owns `NavigationHistory` (the authoritative back/forward stack behind the
-  titlebar chevrons + `⌘[`/`⌘]`). `navigate(to:)` retargets `fileURL`, restarts
-  the FileWatcher (fresh watcher, not a reattach), and re-renders.
+  titlebar chevrons + `⌘[`/`⌘]`). `navigate(to:fragment:history:)` reads the
+  target first (an unreadable one changes nothing, open edit included), then
+  asks about a dirty Quick Edit, and only then commits `history`, `fileURL`
+  and a fresh FileWatcher (not a reattach), reads the file again (it may have
+  changed while the alert was up) and re-renders. Callers pass the new history
+  as a value and never call `confirmDiscardQuickEdit` themselves; mutating
+  `history` directly or asking first brings back dropped edits and stale
+  titles.
 - **Wiki-links resolve against `state.env.wikiIndex` ({stem → markee-doc url}),
   passed in the render payload.** With no index (Quick Look / `readOnly`) every
   `[[link]]` degrades to a non-navigating broken span. The rule lives in

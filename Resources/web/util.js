@@ -81,11 +81,19 @@
     /**
      * Build a paste-ready relative markdown link to a heading:
      * "[Title](file.md#slug)". Brackets in the title are escaped so the link
-     * text stays well-formed.
+     * text stays well-formed. A destination a bare link can't hold (spaces,
+     * parentheses, `<>`, backslashes) goes in `<…>`, as CommonMark allows.
      */
     function headingLinkMarkdown(title, fileName, slug) {
         const safeTitle = String(title || "").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
-        return "[" + safeTitle + "](" + String(fileName || "") + "#" + String(slug || "") + ")";
+        // "#" or "?" in the name would start the fragment or query early;
+        // "%" goes first so a literal "%20" in a name isn't read as a space.
+        const file = String(fileName || "").replace(/%/g, "%25").replace(/#/g, "%23").replace(/\?/g, "%3F");
+        let dest = file + "#" + String(slug || "");
+        if (/[\s()<>\\]/.test(dest)) {
+            dest = "<" + dest.replace(/[\\<>]/g, "\\$&").replace(/[\r\n]/g, encodeURIComponent) + ">";
+        }
+        return "[" + safeTitle + "](" + dest + ")";
     }
 
     /**
@@ -158,7 +166,20 @@
         return reduce ? "auto" : "smooth";
     }
 
+    // Must equal Info.plist's Markdown extensions and Swift's
+    // `MarkdownFile.extensions`; Tests/util.test.js checks the plist.
+    const MARKDOWN_EXTENSIONS = Object.freeze([
+        "md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "mdtxt", "mdtext", "multimarkdown"
+    ]);
+
+    /** True when a URL pathname names a Markdown file (case-insensitive). */
+    function isMarkdownPath(pathname) {
+        const m = /\.([^./]+)$/.exec(String(pathname));
+        return !!m && MARKDOWN_EXTENSIONS.includes(m[1].toLowerCase());
+    }
+
     return {
+        MARKDOWN_EXTENSIONS, isMarkdownPath,
         slugify, pickActiveHeading, scrollBehavior,
         codeLanguageFromClass, wordCount, readingMinutes,
         headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle,

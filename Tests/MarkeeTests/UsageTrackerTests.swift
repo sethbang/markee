@@ -51,6 +51,51 @@ final class UsageTrackerTests: XCTestCase {
         XCTAssertEqual(t.stats.activeDays, 2)
     }
 
+    /// Markee stays running for days (it doesn't quit with its last window),
+    /// so a day of use is also counted when the app is brought forward.
+    func test_activationCountsEachNewDayWithoutARelaunch() {
+        let center = NotificationCenter()
+        let t = UsageTracker(defaults: defaults, now: { self.clock }, notificationCenter: center)
+        t.recordActiveDay()
+
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(t.stats.activeDays, 1)
+
+        clock = clock.addingTimeInterval(24 * 3600)
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(t.stats.activeDays, 2)
+
+        clock = clock.addingTimeInterval(24 * 3600)
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        XCTAssertEqual(t.stats.activeDays, 3)
+    }
+
+    /// Previewing beside a frontmost editor never activates Markee, so
+    /// re-renders, opened documents and checked boxes count the day too.
+    func test_backgroundUseCountsEachNewDayWithoutActivation() {
+        let t = make()
+        t.recordRerender()
+        t.recordRerender()
+        XCTAssertEqual(t.stats.activeDays, 1)
+
+        clock = clock.addingTimeInterval(24 * 3600)
+        t.recordRerender()
+        XCTAssertEqual(t.stats.activeDays, 2)
+
+        clock = clock.addingTimeInterval(24 * 3600)
+        t.recordDocumentOpened(URL(fileURLWithPath: "/tmp/a.md"))
+        XCTAssertEqual(t.stats.activeDays, 3)
+
+        clock = clock.addingTimeInterval(24 * 3600)
+        t.recordDocumentOpened(URL(fileURLWithPath: "/tmp/a.md"))
+        XCTAssertEqual(t.stats.activeDays, 4, "a re-opened document still counts the day")
+
+        clock = clock.addingTimeInterval(24 * 3600)
+        t.recordBoxChecked()
+        XCTAssertEqual(t.stats.activeDays, 5)
+    }
+
     func test_persistsAcrossInstances() {
         let t = make()
         t.recordDocumentOpened(URL(fileURLWithPath: "/tmp/a.md"))

@@ -50,16 +50,22 @@
         post("editState", state);
     }
 
+    // Document nodes can be a <form> whose controls shadow its members by
+    // name, so they are only handled through these.
+    const EL = Element.prototype;
+    const closestOf = (e, sel) => EL.closest.call(e, sel);
+    const PARENT_ELEMENT = Object.getOwnPropertyDescriptor(Node.prototype, "parentElement").get;
+
     function elementOf(node) {
         if (!node) return null;
-        return node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+        return node instanceof Element ? node : PARENT_ELEMENT.call(node);
     }
 
     function blockFor(node) {
         const root = contentRoot();
         const el = elementOf(node);
-        if (!root || !el || !root.contains(el) || el.closest(".markee-quickedit")) return null;
-        let block = el.closest("[data-line]");
+        if (!root || !el || !root.contains(el) || closestOf(el, ".markee-quickedit")) return null;
+        let block = closestOf(el, "[data-line]");
         if (block && !root.contains(block)) block = null;
         // A loose list wraps each item's text in a <p>; the item (with its marker) is the unit.
         if (block && block.tagName === "P" && block.parentElement && block.parentElement.tagName === "LI" &&
@@ -82,7 +88,7 @@
     function nearestLine(el) {
         const root = contentRoot();
         if (!root || !el) return null;
-        const owner = el.closest("[data-line]");
+        const owner = closestOf(el, "[data-line]");
         if (owner && root.contains(owner)) return parseInt(owner.getAttribute("data-line"), 10);
         let line = null;
         for (const s of root.querySelectorAll("[data-line]")) {

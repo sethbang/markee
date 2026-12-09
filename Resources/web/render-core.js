@@ -213,6 +213,22 @@
         return String(s).toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().replace(/\s+/g, "-") || "section";
     }
 
+    // Heading ids are slugged from the rendered heading's textContent, after
+    // the typographer (`--` → en dash, `(c)` → ©, smart quotes), so the
+    // fragment goes through the same inline parse. A fresh env: footnote and
+    // stamp state live in the document's.
+    function renderedHeadingText(md, heading) {
+        let text = "";
+        const walk = (tokens) => {
+            for (const t of tokens) {
+                if (t.type === "text" || t.type === "code_inline") text += t.content;
+                else if (t.type !== "image" && t.children) walk(t.children);
+            }
+        };
+        walk(md.parseInline(heading, {}));
+        return text;
+    }
+
     // markdown-it inline rule for [[target]], [[target#heading]], [[target|alias]].
     // Resolves `target` (case-insensitive) against state.env.wikiIndex
     // (a {stem → markee-doc:// url} map). Unresolved links render as a
@@ -241,7 +257,7 @@
                 const href = target && Object.prototype.hasOwnProperty.call(index, key)
                     && typeof index[key] === "string" ? index[key] : null;
                 if (href) {
-                    const full = heading ? href + "#" + wikiSlug(heading) : href;
+                    const full = heading ? href + "#" + wikiSlug(renderedHeadingText(state.md, heading)) : href;
                     const open = state.push("link_open", "a", 1);
                     open.attrSet("href", full);
                     open.attrSet("class", "markee-wikilink");

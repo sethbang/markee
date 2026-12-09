@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import CryptoKit
 import Foundation
@@ -29,11 +30,27 @@ final class UsageTracker: ObservableObject {
         static let salt = "usage.salt"
     }
 
-    init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
+    init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init,
+         notificationCenter: NotificationCenter = .default) {
         self.defaults = defaults
         self.now = now
+        self.notificationCenter = notificationCenter
         self.stats = snapshot()
+        // Markee keeps running with no windows for days at a time, so a launch
+        // alone undercounts days of use; activation is recorded too.
+        activationObserver = notificationCenter.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recordActiveDay() }
+        }
     }
+
+    deinit {
+        activationObserver.map(notificationCenter.removeObserver)
+    }
+
+    private let notificationCenter: NotificationCenter
+    private var activationObserver: NSObjectProtocol?
 
     func snapshot() -> UsageStats {
         let stored = (defaults.stringArray(forKey: Keys.documentHashes) ?? []).count
@@ -47,7 +64,11 @@ final class UsageTracker: ObservableObject {
     func recordDocumentOpened(_ url: URL) {
         let h = hash(url.standardizedFileURL.path)
         var hashes = defaults.stringArray(forKey: Keys.documentHashes) ?? []
-        guard !hashes.contains(h) else { return }
+        let newDay = bumpActiveDay()
+        guard !hashes.contains(h) else {
+            if newDay { stats = snapshot() }
+            return
+        }
         if hashes.count >= Self.maxStoredHashes {
             defaults.set(defaults.integer(forKey: Keys.documentOverflow) + 1, forKey: Keys.documentOverflow)
         } else {
@@ -58,21 +79,30 @@ final class UsageTracker: ObservableObject {
     }
 
     func recordRerender() {
+        bumpActiveDay()
         defaults.set(defaults.integer(forKey: Keys.rerenders) + 1, forKey: Keys.rerenders)
         stats = snapshot()
     }
 
     func recordBoxChecked() {
+        bumpActiveDay()
         defaults.set(defaults.integer(forKey: Keys.boxesChecked) + 1, forKey: Keys.boxesChecked)
         stats = snapshot()
     }
 
     func recordActiveDay() {
+        if bumpActiveDay() { stats = snapshot() }
+    }
+
+    /// Previewing beside a frontmost editor never activates Markee, so every
+    /// recorded use also counts the day. True when today is newly counted.
+    @discardableResult
+    private func bumpActiveDay() -> Bool {
         let today = dayString(now())
-        guard defaults.string(forKey: Keys.lastActiveDay) != today else { return }
+        guard defaults.string(forKey: Keys.lastActiveDay) != today else { return false }
         defaults.set(defaults.integer(forKey: Keys.activeDays) + 1, forKey: Keys.activeDays)
         defaults.set(today, forKey: Keys.lastActiveDay)
-        stats = snapshot()
+        return true
     }
 
     // MARK: - Helpers

@@ -17,6 +17,23 @@
 
     const errMsg = (e) => (e && e.message) ? e.message : String(e);
 
+    // A <form>'s controls shadow its own members by name (`<input
+    // name="remove">` makes `form.remove` that input), so any element that can
+    // come from the document is only ever handled through these.
+    const EL = Element.prototype;
+    const getterOf = (proto, p) => Object.getOwnPropertyDescriptor(proto, p).get;
+    const CLASS_LIST = getterOf(EL, "classList");
+    const CHILD_NODES = getterOf(Node.prototype, "childNodes");
+    const hasAttr = (e, n) => EL.hasAttribute.call(e, n);
+    const getAttr = (e, n) => EL.getAttribute.call(e, n);
+    const removeAttr = (e, n) => EL.removeAttribute.call(e, n);
+    const attrNames = (e) => EL.getAttributeNames.call(e);
+    const closestOf = (e, sel) => EL.closest.call(e, sel);
+    const matchesOf = (e, sel) => EL.matches.call(e, sel);
+    const removeEl = (e) => EL.remove.call(e);
+    const classListOf = (e) => CLASS_LIST.call(e);
+    const unwrapEl = (e) => EL.replaceWith.apply(e, Array.from(CHILD_NODES.call(e)));
+
     let isReadOnly = false;        // set per-render; gates navigation + chrome
     let currentFileName = "";      // set per-render; the export's <title>
 
@@ -63,7 +80,7 @@
     // A heading hidden behind an open Quick Edit has no box; the edit stands
     // in for it, for both scrolling and the active-heading pick.
     function headingBox(h) {
-        return editWrapper && h.closest(".markee-quickedit-source") ? editWrapper : h;
+        return editWrapper && closestOf(h, ".markee-quickedit-source") ? editWrapper : h;
     }
 
     function setEditStandIn(wrapper) {
@@ -215,7 +232,7 @@
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
             acceptNode(node) {
                 const p = node.parentElement;
-                if (!p || p.closest(MATH_SKIP)) return NodeFilter.FILTER_REJECT;
+                if (!p || closestOf(p, MATH_SKIP)) return NodeFilter.FILTER_REJECT;
                 return NodeFilter.FILTER_ACCEPT;
             }
         });
@@ -320,11 +337,12 @@
         // slugs never duplicate them.
         const pageIds = new Set();
         document.querySelectorAll("[id]").forEach((el) => {
-            if (el === article || !article.contains(el)) pageIds.add(el.id);
+            if (el === article || !article.contains(el)) pageIds.add(getAttr(el, "id"));
         });
         article.querySelectorAll("[id]").forEach((el) => {
-            if (pageIds.has(el.id)) el.removeAttribute("id");
-            else slugCount.set(el.id, 1);
+            const id = getAttr(el, "id");
+            if (pageIds.has(id)) removeAttr(el, "id");
+            else slugCount.set(id, 1);
         });
         pageIds.forEach((id) => slugCount.set(id, 1));
         // Markdown headings carry data-line from render-core; raw-HTML <hN>
@@ -420,9 +438,13 @@
         try { return decodeURIComponent(s); } catch (_) { return s; }
     }
 
+    // As in HTML's own fragment lookup, a legacy `<a name="…">` (common in
+    // READMEs converted from HTML) is the target when no element has the id.
     function scrollToHeading(id) {
-        const el = document.getElementById(id);
-        if (el) headingBox(el).scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+        const content = document.getElementById("content");
+        const el = document.getElementById(id) ||
+            (content && content.querySelector('a[name="' + CSS.escape(String(id)) + '"]'));
+        if (el) EL.scrollIntoView.call(headingBox(el), { behavior: scrollBehavior(), block: "start" });
     }
 
     // ---- lazy Mermaid -------------------------------------------------------
@@ -560,7 +582,7 @@
                 // .katex-mathml is KaTeX's visually-hidden MathML twin, and
                 // .markee-quickedit-source the block hidden behind an open
                 // edit: matches there would be counted but never visible.
-                if (!p || p.closest(".markee-chrome, .markee-quickedit-source, .katex-mathml, script, style")) {
+                if (!p || closestOf(p, ".markee-chrome, .markee-quickedit-source, .katex-mathml, script, style")) {
                     return NodeFilter.FILTER_REJECT;
                 }
                 return NodeFilter.FILTER_ACCEPT;
@@ -628,8 +650,11 @@
 
     // ---- export standalone HTML --------------------------------------------
     async function fetchAsDataURL(url) {
-        const blob = await (await fetch(url)).blob();
-        return await new Promise((resolve, reject) => {
+        return blobAsDataURL(await (await fetch(url)).blob());
+    }
+
+    function blobAsDataURL(blob) {
+        return new Promise((resolve, reject) => {
             const r = new FileReader();
             r.onerror = reject;
             r.onload = () => resolve(r.result);
@@ -659,14 +684,6 @@
     const DOC_PROTO = Object.getPrototypeOf(document);
     const NAMED_SELECTOR = "embed[name], form[name], iframe[name], img[name], object[name], object[id]";
     const clobbers = (v) => v in DOC_PROTO || v === "location";
-    // A <form>'s controls shadow its own members by name (`<input
-    // name="getAttribute">`), so document elements are only ever handled
-    // through these, captured at load.
-    const EL = Element.prototype;
-    const hasAttr = (e, n) => EL.hasAttribute.call(e, n);
-    const getAttr = (e, n) => EL.getAttribute.call(e, n);
-    const removeAttr = (e, n) => EL.removeAttribute.call(e, n);
-    const attrNames = (e) => EL.getAttributeNames.call(e);
     function dropClobberingNames(root) {
         root.querySelectorAll(NAMED_SELECTOR).forEach((e) => {
             ["name", "id"].forEach((a) => {
@@ -702,34 +719,64 @@
 
     // The wrapper only carries a raw-HTML block's source range for Quick Edit.
     function unwrapHtmlBlocks(root) {
-        root.querySelectorAll(".markee-html-block").forEach((e) => e.replaceWith(...e.childNodes));
+        root.querySelectorAll(".markee-html-block").forEach(unwrapEl);
     }
 
     // `file:`: images the export couldn't inline stay relative to the file.
     const EXPORT_CSP = "default-src 'none'; img-src data: file: https: http:; style-src 'unsafe-inline'; " +
         "font-src data:; media-src data: file: https:; form-action 'none'; base-uri 'none'";
 
-    async function exportStandalone() {
+    // Inlined images bloat the export by a third again (base64); past these
+    // an image stays relative, which EXPORT_CSP's `file:` lets load beside it.
+    const EXPORT_IMAGE_LIMITS = { image: 10 * 1024 * 1024, total: 50 * 1024 * 1024 };
+
+    async function fetchImageBlob(src, maxBytes) {
+        const res = await fetch(src);
+        if (!res.ok) return null;
+        if (Number(res.headers.get("Content-Length")) > maxBytes) {
+            if (res.body) res.body.cancel().catch(() => {});
+            return null;
+        }
+        const blob = await res.blob();
+        return blob.size <= maxBytes ? blob : null;
+    }
+
+    // `limits` ({image, total} bytes) is a test hook; Swift passes none.
+    async function exportStandalone(limits) {
+        const caps = Object.assign({}, EXPORT_IMAGE_LIMITS, limits);
         const article = document.getElementById("content");
         if (!article) return "";
         const clone = article.cloneNode(true);
         // Screen-only chrome (copy buttons, badges, heading anchors) never
         // ships in canonical exports.
-        clone.querySelectorAll(".markee-chrome").forEach((e) => e.remove());
+        clone.querySelectorAll(".markee-chrome").forEach(removeEl);
+        // EXPORT_CSP can't stop navigation: a document's meta refresh would
+        // redirect whoever opens the exported file.
+        clone.querySelectorAll("meta[http-equiv]").forEach((e) => {
+            if (getAttr(e, "http-equiv").trim().toLowerCase() === "refresh") removeEl(e);
+        });
         // A block open in Quick Edit is only hidden on screen; export its saved form.
-        clone.querySelectorAll(".markee-quickedit-source").forEach((e) => e.classList.remove("markee-quickedit-source"));
+        clone.querySelectorAll(".markee-quickedit-source").forEach((e) => classListOf(e).remove("markee-quickedit-source"));
         // Source-line stamps only mean something next to the file on disk.
-        clone.querySelectorAll("[data-line],[data-line-end]").forEach((e) => { e.removeAttribute("data-line"); e.removeAttribute("data-line-end"); });
+        clone.querySelectorAll("[data-line],[data-line-end]").forEach((e) => { removeAttr(e, "data-line"); removeAttr(e, "data-line-end"); });
         unwrapHtmlBlocks(clone);
-        clone.querySelectorAll("[data-mermaid-source]").forEach((e) => e.removeAttribute("data-mermaid-source"));
+        clone.querySelectorAll("[data-mermaid-source]").forEach((e) => removeAttr(e, "data-mermaid-source"));
 
-        // Inline images as data URIs
-        const imgs = Array.from(clone.querySelectorAll("img"));
-        await Promise.all(imgs.map(async (img) => {
+        // Inline images as data URIs. Fetched in parallel, but the total cap
+        // is spent in document order so the result doesn't depend on timing.
+        const imgs = Array.from(clone.querySelectorAll("img")).filter((img) => {
             const src = img.getAttribute("src");
-            if (!src) return;
+            return src && !/^data:/i.test(src);
+        });
+        const blobs = await Promise.all(imgs.map((img) =>
+            fetchImageBlob(img.getAttribute("src"), caps.image).catch(() => null)));
+        let inlined = 0;
+        await Promise.all(imgs.map(async (img, i) => {
+            const blob = blobs[i];
+            if (!blob || inlined + blob.size > caps.total) return;
+            inlined += blob.size;
             try {
-                img.setAttribute("src", await fetchAsDataURL(src));
+                img.setAttribute("src", await blobAsDataURL(blob));
             } catch (_) { /* leave src as-is */ }
         }));
 
@@ -788,8 +835,8 @@ ${cssParts.join("\n\n")}
         const clone = article.cloneNode(true);
         // Screen-only chrome + KaTeX's hidden MathML tree would pollute/duplicate
         // the text; drop them (same markee-chrome contract exportStandalone uses).
-        clone.querySelectorAll(".markee-chrome, .katex-mathml").forEach((e) => e.remove());
-        clone.querySelectorAll(".markee-quickedit-source").forEach((e) => e.classList.remove("markee-quickedit-source"));
+        clone.querySelectorAll(".markee-chrome, .katex-mathml").forEach(removeEl);
+        clone.querySelectorAll(".markee-quickedit-source").forEach((e) => classListOf(e).remove("markee-quickedit-source"));
         unwrapHtmlBlocks(clone);
         // innerText needs a laid-out element; a detached clone degrades to
         // textContent (no block breaks). Attach off-screen to force layout.
@@ -919,7 +966,7 @@ ${cssParts.join("\n\n")}
     // (or open a new window on ⌘/ctrl/middle-click). Capture phase so it beats
     // the default anchor handling. Other link schemes keep their existing path.
     function interceptLinkClick(ev, forceNewWindow) {
-        const a = ev.target && ev.target.closest && ev.target.closest("a[href]");
+        const a = ev.target instanceof Element ? closestOf(ev.target, "a[href]") : null;
         if (!a) return;
         let url;
         try { url = new URL(a.href); } catch (_) { return; }
@@ -935,7 +982,7 @@ ${cssParts.join("\n\n")}
             return;
         }
         if (isReadOnly) return;
-        if (!/\.(md|markdown)$/i.test(url.pathname)) return;
+        if (!window.markeeUtil.isMarkdownPath(url.pathname)) return;
         ev.preventDefault();
         post("navigate", {
             path: url.pathname,
@@ -958,10 +1005,10 @@ ${cssParts.join("\n\n")}
     }, true);
     document.addEventListener("click", (ev) => {
         const t = ev.target;
-        if (!t || !t.closest || !t.closest("li.task-list-item")) return;
+        if (!(t instanceof Element) || !closestOf(t, "li.task-list-item")) return;
         const sel = window.getSelection();
         const suppress = window.markeeUtil.shouldSuppressTaskToggle({
-            onCheckbox: !!(t.matches && t.matches('input[type="checkbox"]')),
+            onCheckbox: matchesOf(t, 'input[type="checkbox"]'),
             hasSelection: !!sel && !sel.isCollapsed,
             dx: ev.clientX - taskPointerDown.x,
             dy: ev.clientY - taskPointerDown.y

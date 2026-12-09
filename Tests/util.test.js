@@ -4,12 +4,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const fs = require("node:fs");
 
 const {
     slugify, pickActiveHeading,
     codeLanguageFromClass, wordCount, readingMinutes,
     headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle,
-    maskCurrencyDollars, scrollBehavior
+    maskCurrencyDollars, scrollBehavior, MARKDOWN_EXTENSIONS, isMarkdownPath
 } = require(path.join(__dirname, "..", "Resources", "web", "util.js"));
 
 test("slugify — basic kebabification", () => {
@@ -144,6 +145,32 @@ test("headingLinkMarkdown — escapes brackets in the title", () => {
     );
 });
 
+test("headingLinkMarkdown — file names with spaces, parentheses, angle brackets, #, ? or % stay one link", () => {
+    const { createRenderer } = require(path.join(__dirname, "..", "Resources", "web", "render-core.js"));
+    const md = createRenderer({
+        markdownit: require(path.join(__dirname, "..", "Resources", "web", "vendor", "markdown-it", "markdown-it.min.js"))
+    });
+    const cases = {
+        "My Notes.md": "My%20Notes.md#intro",
+        "notes (draft).md": "notes%20(draft).md#intro",
+        "a(b.md": "a(b.md#intro",
+        "a<b>.md": "a%3Cb%3E.md#intro",
+        "back\\slash<.md": "back%5Cslash%3C.md#intro",
+        "C# notes.md": "C%23%20notes.md#intro",
+        "C#.md": "C%23.md#intro",
+        "a%20b.md": "a%2520b.md#intro",
+        "100%.md": "100%25.md#intro",
+        "Why?.md": "Why%3F.md#intro"
+    };
+    for (const [name, href] of Object.entries(cases)) {
+        const link = headingLinkMarkdown("Intro", name, "intro");
+        const html = md.render(link, {});
+        assert.match(html, new RegExp('<a href="' + href.replace(/[.()%]/g, "\\$&") + '">Intro</a>'), link + " → " + html);
+    }
+    assert.equal(headingLinkMarkdown("Intro", "My Notes.md", "intro"), "[Intro](<My Notes.md#intro>)");
+    assert.equal(headingLinkMarkdown("Intro", "C#.md", "intro"), "[Intro](C%23.md#intro)");
+});
+
 test("findMatchOffsets — case-insensitive, non-overlapping", () => {
     assert.deepEqual(findMatchOffsets("aXaXa", "x"), [1, 3]);
     assert.deepEqual(findMatchOffsets("AaAa", "aa"), [0, 2]);
@@ -196,4 +223,28 @@ test("scrollBehavior — smooth unless reduced motion is requested", () => {
     assert.equal(scrollBehavior(mm(false)), "smooth");
     assert.equal(scrollBehavior(mm(true)), "auto");
     assert.equal(scrollBehavior(undefined), "smooth");
+});
+
+test("MARKDOWN_EXTENSIONS matches Info.plist's declared Markdown extensions", () => {
+    const plist = fs.readFileSync(path.join(__dirname, "..", "Resources", "Info.plist"), "utf8");
+    const block = plist.match(/<key>public\.filename-extension<\/key>\s*<array>([\s\S]*?)<\/array>/);
+    assert.ok(block, "Info.plist declares filename extensions");
+    const declared = [...block[1].matchAll(/<string>([^<]+)<\/string>/g)].map((m) => m[1]);
+    assert.deepEqual([...MARKDOWN_EXTENSIONS].sort(), declared.sort());
+});
+
+test("isMarkdownPath accepts every declared extension, case-insensitively", () => {
+    for (const ext of ["md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "mdtxt", "mdtext", "multimarkdown"]) {
+        assert.ok(isMarkdownPath(`/docs/notes.${ext}`), ext);
+        assert.ok(isMarkdownPath(`/docs/notes.${ext.toUpperCase()}`), ext.toUpperCase());
+    }
+    for (const p of ["/docs/notes.txt", "/docs/notes.mdx", "/docs/md", "/docs.md/notes", "/docs/", ""]) {
+        assert.equal(isMarkdownPath(p), false, p);
+    }
+});
+
+test("app.js decides in-window navigation with isMarkdownPath, not its own extension list", () => {
+    const app = fs.readFileSync(path.join(__dirname, "..", "Resources", "web", "app.js"), "utf8");
+    assert.match(app, /isMarkdownPath\(url\.pathname\)/);
+    assert.doesNotMatch(app, /md\|markdown/);
 });

@@ -954,6 +954,229 @@ final class PreviewControllerTests: XCTestCase {
 
         XCTAssertEqual(try String(contentsOf: real, encoding: .utf8), "- [x] a\n")
     }
+
+    // MARK: - Write-back to a moved or deleted file
+
+    func test_taskToggle_onDeletedFileSaysMovedOrDeleted() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "- [ ] a\n".write(to: file, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: file)
+        try FileManager.default.removeItem(at: file)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: doc.md was moved or deleted.")
+    }
+
+    func test_taskToggle_onDeletedFileDuringEditSnapsTheBoxBack() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "- [ ] a\n\nb\n".write(to: file, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: file)
+        send(controller, ["kind": "ready"])
+        let calls = recordJS(controller)
+        openEdit(controller)
+        try FileManager.default.removeItem(at: file)
+
+        toggle(controller, line: 0, checked: true)
+
+        XCTAssertEqual(controller.errorBanner, "Can't toggle task: doc.md was moved or deleted.")
+        XCTAssertFalse(calls().contains { $0.0 == "render" })
+        XCTAssertFalse(calls().contains { $0.0 == "noticeQuickEdit" })
+        let unflip = calls().first { $0.0 == "setTaskChecked" }
+        XCTAssertEqual(unflip?.1.first as? Int, 0)
+        XCTAssertEqual(unflip?.1.last as? Bool, false)
+    }
+
+    func test_quickEditSave_onDeletedFileSaysMovedOrDeleted() throws {
+        let file = tempDir.appendingPathComponent("doc.md")
+        try "a\n".write(to: file, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: file)
+        makeDirty(controller)
+        var resolved: [Any] = []
+        controller.onJSCall = { name, args in if name == "resolveQuickEdit" { resolved = args } }
+        try FileManager.default.removeItem(at: file)
+
+        send(controller, ["kind": "blockEdit", "start": 0, "end": 1, "original": "a", "replacement": "b"])
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual((resolved.first as? [String: Any])?["reason"] as? String, "write")
+        XCTAssertEqual(controller.errorBanner, "Can't save: doc.md was moved or deleted.")
+        XCTAssertTrue(controller.quickEdit.open, "the edit stays open so the save can be retried")
+
+        try "a\n".write(to: file, atomically: true, encoding: .utf8)
+        resolved = []
+        send(controller, ["kind": "blockEdit", "start": 0, "end": 1, "original": "a", "replacement": "b"])
+
+        XCTAssertEqual((resolved.first as? [String: Any])?["ok"] as? Bool, true)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "b\n")
+    }
+
+    // MARK: - Re-entrant discard prompt
+
+    func test_secondEscWhileDiscardAlertIsUpDoesNotAskAgain() throws {
+        for answer in [false, true] {
+            let file = tempDir.appendingPathComponent("doc-\(answer).md")
+            try "# Hello\n".write(to: file, atomically: true, encoding: .utf8)
+            let controller = PreviewController(fileURL: file)
+            makeDirty(controller)
+            let calls = jsCalls(controller)
+            var asked = 0
+            controller.discardPrompt = { [unowned self, unowned controller] in
+                asked += 1
+                if asked == 1 { self.send(controller, ["kind": "discardRequest"]) }
+                return answer
+            }
+
+            send(controller, ["kind": "discardRequest"])
+
+            XCTAssertEqual(asked, 1, "answer \(answer)")
+            if answer {
+                XCTAssertEqual(calls().filter { $0 == "cancelQuickEdit" }.count, 1)
+                XCTAssertFalse(controller.quickEdit.open)
+            } else {
+                XCTAssertEqual(calls(), ["focusQuickEdit"])
+                XCTAssertTrue(controller.quickEdit.needsDiscardConfirmation)
+            }
+        }
+    }
+
+    // MARK: - Navigation to an unreadable file
+
+    func test_goBackToDeletedFileKeepsCurrentDocument() throws {
+        let a = tempDir.appendingPathComponent("a.md")
+        let b = tempDir.appendingPathComponent("b.md")
+        try "# A\n".write(to: a, atomically: true, encoding: .utf8)
+        try "# B\n".write(to: b, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: a)
+        controller.openFromTree(b)
+        try FileManager.default.removeItem(at: a)
+
+        controller.goBack()
+
+        XCTAssertEqual(controller.fileURL, b)
+        XCTAssertTrue(controller.history.canGoBack)
+        XCTAssertFalse(controller.history.canGoForward)
+        XCTAssertEqual(controller.history.current, b.standardizedFileURL)
+        XCTAssertTrue(controller.errorBanner?.contains("a.md") ?? false, controller.errorBanner ?? "nil")
+    }
+
+    func test_goForwardToDeletedFileKeepsCurrentDocument() throws {
+        let a = tempDir.appendingPathComponent("a.md")
+        let b = tempDir.appendingPathComponent("b.md")
+        try "# A\n".write(to: a, atomically: true, encoding: .utf8)
+        try "# B\n".write(to: b, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: a)
+        controller.openFromTree(b)
+        controller.goBack()
+        try FileManager.default.removeItem(at: b)
+
+        controller.goForward()
+
+        XCTAssertEqual(controller.fileURL, a)
+        XCTAssertTrue(controller.history.canGoForward)
+        XCTAssertTrue(controller.errorBanner?.contains("b.md") ?? false, controller.errorBanner ?? "nil")
+    }
+
+    func test_treeOpenOfDeletedFileDoesNotAskToDiscardTheEdit() throws {
+        let a = tempDir.appendingPathComponent("a.md")
+        let b = tempDir.appendingPathComponent("b.md")
+        try "# A\n".write(to: a, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: a)
+        makeDirty(controller)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return true }
+
+        controller.openFromTree(b)
+
+        XCTAssertEqual(asked, 0)
+        XCTAssertTrue(controller.quickEdit.needsDiscardConfirmation)
+        XCTAssertEqual(controller.fileURL, a)
+        XCTAssertFalse(controller.history.canGoBack)
+    }
+
+    /// The target is read again after the discard prompt: a save made while
+    /// the alert was up must be what renders (and what toggles compare to).
+    func test_navigateRendersTargetChangedWhileDiscardAlertWasUp() throws {
+        let a = tempDir.appendingPathComponent("a.md")
+        let b = tempDir.appendingPathComponent("b.md")
+        try "# A\n".write(to: a, atomically: true, encoding: .utf8)
+        try "- [ ] old\n".write(to: b, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: a)
+        send(controller, ["kind": "ready"])
+        makeDirty(controller)
+        controller.discardPrompt = {
+            try? "- [ ] new\n".write(to: b, atomically: true, encoding: .utf8)
+            return true
+        }
+        let calls = recordJS(controller)
+
+        controller.openFromTree(b)
+
+        XCTAssertEqual(controller.fileURL, b)
+        XCTAssertEqual(renderedSources(calls()), ["- [ ] new\n"])
+        toggle(controller, line: 0, checked: true)
+        XCTAssertEqual(try String(contentsOf: b, encoding: .utf8), "- [x] new\n")
+    }
+
+    func test_searchResultForDeletedFileDoesNotAskToDiscardTheEdit() throws {
+        let a = tempDir.appendingPathComponent("a.md")
+        let b = tempDir.appendingPathComponent("b.md")
+        try "# A\n".write(to: a, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: a)
+        controller.showSearchPalette = true
+        makeDirty(controller)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return true }
+
+        controller.chooseSearchResult(WorkspaceSearch.Result(url: b, name: "b.md", snippet: "", score: 1))
+
+        XCTAssertEqual(asked, 0)
+        XCTAssertTrue(controller.quickEdit.needsDiscardConfirmation)
+        XCTAssertEqual(controller.fileURL, a)
+        XCTAssertFalse(controller.history.canGoBack)
+        XCTAssertFalse(controller.showSearchPalette, "the banner must not sit behind the palette")
+        XCTAssertTrue(controller.errorBanner?.contains("b.md") ?? false, controller.errorBanner ?? "nil")
+    }
+
+    func test_searchResultClosesPaletteOnceDiscarded() throws {
+        let a = tempDir.appendingPathComponent("a.md")
+        let b = tempDir.appendingPathComponent("b.md")
+        try "# A\n".write(to: a, atomically: true, encoding: .utf8)
+        try "# B\n".write(to: b, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: a)
+        controller.showSearchPalette = true
+        controller.searchQuery = "b"
+        makeDirty(controller)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return true }
+
+        controller.chooseSearchResult(WorkspaceSearch.Result(url: b, name: "b.md", snippet: "", score: 1))
+
+        XCTAssertEqual(asked, 1)
+        XCTAssertEqual(controller.fileURL, b)
+        XCTAssertFalse(controller.showSearchPalette)
+        XCTAssertEqual(controller.searchQuery, "")
+    }
+
+    func test_goBackToDeletedFileDoesNotAskToDiscardTheEdit() throws {
+        let a = tempDir.appendingPathComponent("a.md")
+        let b = tempDir.appendingPathComponent("b.md")
+        try "# A\n".write(to: a, atomically: true, encoding: .utf8)
+        try "# B\n".write(to: b, atomically: true, encoding: .utf8)
+        let controller = PreviewController(fileURL: a)
+        controller.openFromTree(b)
+        makeDirty(controller)
+        var asked = 0
+        controller.discardPrompt = { asked += 1; return true }
+        try FileManager.default.removeItem(at: a)
+
+        controller.goBack()
+
+        XCTAssertEqual(asked, 0)
+        XCTAssertTrue(controller.quickEdit.needsDiscardConfirmation)
+        XCTAssertEqual(controller.fileURL, b)
+    }
 }
 
 private final class StubWindowDelegate: NSObject, NSWindowDelegate {

@@ -20,6 +20,8 @@ All notable changes to Markee are documented here. Format roughly follows
 - A Markdown attribute block with mixed-case names such as `{data-Line=0}`
   can no longer change the source range Quick Edit opens or where the outline
   and Open in Editor jump to.
+- Exported HTML no longer keeps a document's `<meta http-equiv="refresh">`
+  redirect.
 
 ### Fixed
 - Ticking a checkbox in a file with a stray old-Mac line ending (a lone CR)
@@ -80,6 +82,34 @@ All notable changes to Markee are documented here. Format roughly follows
 - The editor command in Settings now saves when you leave the field, not only
   on Return.
 - The last row of the Files sidebar is no longer hidden under the window edge.
+- Files with any Markdown extension Markee opens (`.mdown`, `.mkd`, `.mkdn`,
+  `.mdwn`, `.mdtxt`, `.mdtext`, `.multimarkdown`) now appear in the Files
+  sidebar, search and wiki-links, and links to them open in the same window
+  like `.md` links.
+- Copy Link to Heading now produces a working Markdown link when the file
+  name has spaces or parentheses.
+- `[[Note#Heading]]` wiki-links now land on headings that contain `--`,
+  `(c)`, `...` or quotes.
+- Links to legacy `<a name="…">` anchors now scroll to them.
+- Inlined images in exported HTML are capped (10 MB each, 50 MB in total);
+  larger ones stay as relative links.
+- Raw HTML forms whose fields share names with built-in DOM methods (such as
+  `<input name="remove">`) no longer break Export, Find, the outline, task
+  toggles or Quick Edit.
+- Toggling a task or saving a Quick Edit in a file that was moved or deleted
+  now says so, instead of calling it read-only.
+- Pressing Esc twice quickly in a Quick Edit with unsaved changes no longer
+  opens two discard prompts.
+- Going back or forward to a file that can't be read leaves the current
+  document, its history and any open edit as they were, instead of showing
+  the old page under the new file's name.
+- Entering a license key again while activation is still in progress no
+  longer uses a second device slot; the menu and drawer show "Activating…"
+  until Polar answers.
+- The Terminal command suggested by Install Command Line Tool now creates
+  `/usr/local/bin` first, which is often missing on Apple Silicon Macs.
+- "Days with Markee" now counts every day you use Markee, not just the days
+  it launches.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media

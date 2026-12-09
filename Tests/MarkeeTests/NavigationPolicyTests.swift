@@ -23,6 +23,12 @@ final class NavigationPolicyTests: XCTestCase {
         XCTAssertEqual(decide("markee-doc://doc/notes.md"), .cancel)
     }
 
+    func test_everyDeclaredMarkdownExtensionIsKeptOutOfTheMainFrame() {
+        for ext in ["md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "mdtxt", "mdtext", "multimarkdown", "MDOWN"] {
+            XCTAssertEqual(decide("markee-doc://doc/notes.\(ext)"), .cancel, ext)
+        }
+    }
+
     func test_externalAndBlockedSchemes() {
         let url = URL(string: "https://example.com")!
         XCTAssertEqual(decide("https://example.com"), .openExternally(url))

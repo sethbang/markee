@@ -236,6 +236,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// The Terminal fallback. /usr/local/bin is often missing on Apple
+    /// Silicon, so it is created first.
+    static func cliInstallCommand(source: URL, target: URL) -> String {
+        func quoted(_ path: String) -> String {
+            "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let folder = quoted(target.deletingLastPathComponent().path)
+        return "sudo mkdir -p \(folder) && sudo ln -sf \(quoted(source.path)) \(quoted(target.path))"
+    }
+
     static func installCLI() {
         guard let bundleCLI = Bundle.main.url(forResource: "cli/markee", withExtension: nil) else {
             NSSound.beep(); return
@@ -252,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try FileManager.default.createSymbolicLink(at: target, withDestinationURL: bundleCLI)
             let ok = NSAlert(); ok.messageText = "Installed"; ok.informativeText = "You can now run 'markee <file>' from Terminal."; ok.runModal()
         } catch {
-            let cmd = "sudo ln -sf \"\(bundleCLI.path)\" \"\(target.path)\""
+            let cmd = cliInstallCommand(source: bundleCLI, target: target)
             let a = NSAlert()
             a.messageText = "Could not write to /usr/local/bin"
             a.informativeText = "Run this in Terminal:\n\n\(cmd)"

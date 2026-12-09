@@ -45,6 +45,17 @@ test("SECURITY.md documents the export CSP as app.js sets it", () => {
     assert.match(flat(s), /Access-Control-Allow-Origin/);
 });
 
+test("SECURITY.md states the export's image caps and refresh stripping as app.js sets them", () => {
+    const app = read("Resources/web/app.js");
+    const m = /const EXPORT_IMAGE_LIMITS = \{ image: (\d+) \* 1024 \* 1024, total: (\d+) \* 1024 \* 1024 \};/.exec(app);
+    assert.ok(m, "EXPORT_IMAGE_LIMITS found");
+    const s = flat(read("SECURITY.md"));
+    assert.ok(s.includes(`over ${m[1]} MB`), `SECURITY.md names the ${m[1]} MB per-image cap`);
+    assert.ok(s.includes(`past ${m[2]} MB`), `SECURITY.md names the ${m[2]} MB total cap`);
+    assert.match(app, /meta\[http-equiv\]/);
+    assert.ok(s.includes('`<meta http-equiv="refresh">`'), "SECURITY.md says the export drops meta refresh");
+});
+
 test("SECURITY.md names the file types revealed in Finder instead of opened", () => {
     const nav = read("Sources/Markee/NavigationPolicy.swift");
     const risky = /let risky: \[UTType\] = \[([^\]]+)\]/.exec(nav);

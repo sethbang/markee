@@ -46,3 +46,48 @@ test("prototype keys never resolve ([[constructor]], [[__proto__]])", () => {
         assert.doesNotMatch(html, /<a |function/, name);
     }
 });
+
+// Heading ids are slugged from the rendered heading text (typographer on), so
+// a [[Note#Heading]] fragment must be slugged from that text too.
+test("[[Note#Heading]] fragment matches the id of the typographer-rendered heading", () => {
+    const { slugify } = require(path.join(ROOT, "Resources", "web", "util.js"));
+    const r = md();
+    const headingId = (heading) => {
+        const html = r.render("## " + heading, {});
+        const text = html.replace(/<[^>]*>/g, "").trim()
+            .replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+        return slugify(text);
+    };
+    const cases = {
+        "Don't stop -- now": "dont-stop-now",
+        "Copyright (c) notes": "copyright-notes",
+        "Wait... what": "wait-what",
+        "Q & A": "q-a",
+        "Use *emphasis* `code`": "use-emphasis-code"
+    };
+    for (const [heading, slug] of Object.entries(cases)) {
+        assert.equal(headingId(heading), slug, heading);
+        const html = r.render("[[Note#" + heading + "]]", { wikiIndex: INDEX });
+        const href = (html.match(/href="([^"]*)"/) || [])[1];
+        assert.equal(href, "markee-doc://doc/Note.md#" + slug, heading);
+    }
+});
+
+// The fragment's nested inline parse must not disturb the document's own
+// render under the full plugin set (footnotes, attrs, task lists, stamps).
+test("[[Note#Heading]] fragment parse leaves the rest of the document untouched", () => {
+    const full = createRenderer({
+        markdownit: require(path.join(VENDOR, "markdown-it.min.js")),
+        footnote: require(path.join(VENDOR, "markdown-it-footnote.min.js")),
+        deflist: require(path.join(VENDOR, "markdown-it-deflist.min.js")),
+        attrs: require(path.join(VENDOR, "markdown-it-attrs.min.js")),
+        taskLists: require(path.join(VENDOR, "markdown-it-task-lists.min.js"))
+    });
+    const doc = (link) => "# H\n\n<div>\nraw\n</div>\n\n- [ ] task " + link + "\n\nfoot[^1]\n\n[^1]: note\n";
+    const env = () => ({ wikiIndex: INDEX, stampKey: "K" });
+    const withFragment = full.render(doc("[[Note#Setup -- macOS|L]]"), env());
+    const plain = full.render(doc("[[Note|L]]"), env());
+    assert.ok(withFragment.includes("Note.md#setup-macos"), withFragment);
+    assert.equal(withFragment.replace("#setup-macos", ""), plain);
+    assert.match(full.render("[[Note#Title {.x}]]", env()), /href="markee-doc:\/\/doc\/Note\.md#title-x"/);
+});

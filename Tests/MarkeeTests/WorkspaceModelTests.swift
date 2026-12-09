@@ -41,6 +41,15 @@ final class WorkspaceModelTests: XCTestCase {
                        tmp.appendingPathComponent("lonely").standardizedFileURL.path)
     }
 
+    func test_isMarkdown_acceptsEveryDeclaredExtensionCaseInsensitively() {
+        for ext in ["md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "mdtxt", "mdtext", "multimarkdown", "Mdown", "MD"] {
+            XCTAssertTrue(WorkspaceModel.isMarkdown(URL(fileURLWithPath: "/w/a.\(ext)")), ext)
+        }
+        for ext in ["txt", "html", "mdx", ""] {
+            XCTAssertFalse(WorkspaceModel.isMarkdown(URL(fileURLWithPath: "/w/a.\(ext)")), ext)
+        }
+    }
+
     func test_docBase_atRoot_isBare() {
         let root = URL(fileURLWithPath: "/repo")
         XCTAssertEqual(WorkspaceModel.docBase(for: URL(fileURLWithPath: "/repo/README.md"), root: root),
