@@ -17,7 +17,7 @@ just reset          # wipe ALL local state + relaunch a fresh, un-licensed insta
 just reset-nudges   # like reset, but force the supporter nudges on immediately (no grace period)
 just reset-sandbox  # like reset-nudges, but point at the Polar sandbox (sources .env.local) for licensing tests
 just clean-install  # full from-scratch: remove + rebuild + reinstall + wipe + relaunch
-just test           # swift test + node --test (util, render, wikilink, reflow, quickedit .test.js)
+just test           # swift test + node --test (util, render, wikilink, reflow, quickedit, ci-config .test.js)
 just dev            # launch with the Debug menu (MARKEE_DEV_TOOLS=1) + forced nudge/supporter state
 just install        # builds, quits Markee, replaces /Applications/Markee.app
 just notarize       # builds, signs, notarizes, and staples (see "Signing & notarization")
@@ -188,16 +188,26 @@ two Quick Look extensions under `Contents/PlugIns/`.
   files are built and gitignored
 - `Resources/cli/markee` — shell launcher (`open -b com.markee.preview`)
 - `scripts/` — `fetch-vendor.sh` (pinned jsdelivr downloads, verified against
-  `vendor.sha256`), `build-icon.sh` (`sips` + `iconutil`), `sign-app.sh`,
-  `notarize-app.sh`
+  `vendor.sha256`), `build-icon.sh` (`sips` + `iconutil`), `build-app.sh`
+  (the one bundle-assembly definition behind `just app` and the release job),
+  `sign-app.sh`, `notarize-app.sh`, `check-plist-versions.sh` (the three
+  `Resources/*Info.plist` must share CFBundleShortVersionString and
+  CFBundleVersion; `--tag` also matches them to a release tag)
+- `scripts/update-requirement.txt` + `verify-update-requirement.sh` — the
+  updater's code requirement for the release pipeline, and the check of a
+  built bundle against it
 - `scripts/vendor.sha256` — SHA-256 manifest of every vendored file;
   `fetch-vendor.sh` fails on mismatch
 - `Tests/MarkeeTests/`, `Tests/MarkeeKitTests/` — Swift unit tests;
   `Tests/{util,render,wikilink,reflow,quickedit}.test.js` — Node `--test` suites
   (helpers, render snapshot + source lines + attrs allowlist, wiki-links,
-  reflow); `Tests/snapshots/sample.html` is the render golden
-- `.github/workflows/` — `ci.yml` (lint + build/test on push/PR) and
-  `release.yml` (tag-triggered signed + notarized release)
+  reflow); `Tests/snapshots/sample.html` is the render golden;
+  `Tests/ci-config.test.js` pins the workflow hardening below and the plist
+  version check
+- `.github/workflows/` — `ci.yml` (on push/PR: plist-version check,
+  SwiftLint, ShellCheck on `scripts/*.sh` + `Resources/cli/markee`,
+  actionlint, then build/test) and `release.yml` (tag-triggered signed +
+  notarized release)
 - `fixtures/sample.md` — exercises most rendering features
 - `site/` + `wrangler.toml` — the markee.sbang.dev landing page, deployed as
   Cloudflare Workers static assets (`_headers` carries its CSP/HSTS)
@@ -420,8 +430,13 @@ two Quick Look extensions under `Contents/PlugIns/`.
   the customer portal.
 - **Updates must pass `Updater.updateRequirement`** (Developer ID Application,
   team `N8427TN2XH`, bundle id `com.markee.preview`, strict nested-code check)
-  before the swap helper runs. Changing the signing team or bundle id means
-  updating that string in the same release — otherwise every installed copy
+  before the swap helper runs. `scripts/update-requirement.txt` is the same
+  string for the release pipeline: `release.yml` runs
+  `scripts/verify-update-requirement.sh` (`codesign --verify --deep --strict
+  --all-architectures -R`) on the signed and again on the stapled bundle, and
+  `test_releaseRequirementFileMatchesUpdater` fails unless the file equals
+  `Updater.updateRequirement`. Changing the signing team or bundle id means
+  updating both in the same release — otherwise every installed copy
   refuses the update and falls back to the manual download page. Ad-hoc dev
   builds can't self-update by design.
 - **No `polar_oat_` token may enter the app bundle.** The customer-portal
@@ -462,8 +477,22 @@ Developer ID `.p12`), `MACOS_CERT_PASSWORD`, `NOTARY_KEY_P8` (base64 of the API
 key `.p8`), `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`. The job runs in the `release`
 environment and refuses tags whose commit isn't on `main`; give that
 environment required reviewers (and move the five secrets into it) so a pushed
-tag alone can't sign and publish. `ci.yml` (push/PR) stays ad-hoc — signing
-secrets must never reach PR builds. Actions are pinned by commit SHA (version
+tag alone can't sign and publish. It runs after an unprivileged `verify` job
+(read-only token, no environment) that checks on-main, then the tag against
+the plists, then lints and tests; the Homebrew tools (`just`, SwiftLint) run
+only there. The `release` job holds the only `contents: write` token and must
+run nothing but system tools and `scripts/` (no `brew`, no `just`) while the
+signing keychain is unlocked. Both pin Xcode via `DEVELOPER_DIR`
+(`Xcode_16.4`), matched by `ci.yml`'s macos-15 leg and `RELEASE_XCODE` in
+the config test: bump them together,
+to a path the runner image's README lists. Every job has `timeout-minutes`,
+checkouts set `persist-credentials: false`, and `notarytool` waits at most
+30m. `ci.yml` (push/PR) stays ad-hoc — signing
+secrets must never reach PR builds. Its lint job fails every push on a
+plist-version mismatch (bump all three `Resources/*Info.plist` together, not
+just at tag time) and on any ShellCheck or actionlint finding; locally,
+`Tests/ci-config.test.js` skips its lint-clean tests when `shellcheck` or
+`actionlint` isn't installed, so CI is the gate. Actions are pinned by commit SHA (version
 in a trailing comment); `.github/dependabot.yml` keeps them current.
 
 ## Not yet built

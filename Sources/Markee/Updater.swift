@@ -139,6 +139,10 @@ final class UpdateProgressPanel: UpdateProgressReporting {
     func close() { panel.close() }
 }
 
+enum UpdateCheckDecision: Equatable, Sendable {
+    case upToDate, skip, offer
+}
+
 @MainActor
 final class Updater {
     static let shared = Updater()
@@ -194,17 +198,23 @@ final class Updater {
         // than suppressed for 24h.
         UserDefaults.standard.set(Date(), forKey: Self.lastCheckKey)
 
-        guard release.version > currentVersion else {
-            if userInitiated { presentUpToDate() }
-            return
+        switch Self.checkDecision(
+            latest: release.version, tagName: release.tagName, current: currentVersion,
+            skippedTag: UserDefaults.standard.string(forKey: Self.skippedVersionKey),
+            userInitiated: userInitiated) {
+        case .upToDate: presentUpToDate()
+        case .skip: return
+        case .offer: presentUpdateAvailable(release)
         }
+    }
 
-        if !userInitiated,
-           UserDefaults.standard.string(forKey: Self.skippedVersionKey) == release.tagName {
-            return
-        }
-
-        presentUpdateAvailable(release)
+    /// A skipped version is only honoured by the silent launch check; asking
+    /// explicitly always offers it.
+    nonisolated static func checkDecision(latest: AppVersion, tagName: String, current: AppVersion,
+                                          skippedTag: String?, userInitiated: Bool) -> UpdateCheckDecision {
+        guard latest > current else { return userInitiated ? .upToDate : .skip }
+        if !userInitiated, skippedTag == tagName { return .skip }
+        return .offer
     }
 
     nonisolated static func fetchLatestRelease(repo: String) async throws -> GitHubRelease {
@@ -326,6 +336,8 @@ final class Updater {
     /// Developer ID Application certificate of Markee's team, with Markee's
     /// bundle id. HTTPS alone only proves the bytes came from GitHub — this
     /// proves they came from us, so a hijacked release can't ship a foreign app.
+    /// release.yml verifies each build against scripts/update-requirement.txt,
+    /// which `test_releaseRequirementFileMatchesUpdater` pins to this string.
     nonisolated static let updateRequirement = """
         anchor apple generic and identifier "com.markee.preview" \
         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
@@ -478,7 +490,8 @@ final class Updater {
 
     /// The detached swap helper: waits for this process (`$1`) to quit, swaps
     /// `$2` into `$3` keeping a `.old` backup until success, and relaunches
-    /// (with `$4`, default `open`).
+    /// (with `$4`, default `open`). `$5` overrides the 300-poll wait limit
+    /// (tests only).
     /// If the app is still running after ~60 s it gives up without touching
     /// the installed copy — replacing a live bundle corrupts it. Exits 0 on
     /// success, 1 on a recoverable failure (previous version restored), 2 if
@@ -486,12 +499,13 @@ final class Updater {
     nonisolated static let swapScript = """
         #!/bin/bash
         PID="$1"; NEW="$2"; DEST="$3"; OPEN="${4:-open}"   # $4: tests stub out relaunch
+        MAXWAIT="${5:-300}"
         trap 'rm -f "$0"' EXIT
         WAITED=0
         while kill -0 "$PID" 2>/dev/null; do
           sleep 0.2
           WAITED=$((WAITED + 1))
-          if [ "$WAITED" -ge 300 ]; then
+          if [ "$WAITED" -ge "$MAXWAIT" ]; then
             osascript -e "display alert \\"Markee update not installed\\" message \\"Markee didn't quit, so the update was skipped. Quit Markee and check for updates again.\\"" 2>/dev/null || true
             exit 3
           fi
@@ -517,6 +531,12 @@ final class Updater {
         fi
         """
 
+    /// No `$4`/`$5`: production relaunches with `open` and waits the full
+    /// `MAXWAIT` default; only tests override them.
+    nonisolated static func swapHelperArguments(script: URL, newBundle: URL, installPath: String) -> [String] {
+        [script.path, String(ProcessInfo.processInfo.processIdentifier), newBundle.path, installPath]
+    }
+
     /// Write `swapScript` to a temp file and launch it detached. It outlives
     /// this process by design — not waited on.
     @discardableResult
@@ -528,12 +548,8 @@ final class Updater {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [
-            scriptURL.path,
-            String(ProcessInfo.processInfo.processIdentifier),
-            newBundle.path,
-            installPath,
-        ]
+        process.arguments = swapHelperArguments(script: scriptURL, newBundle: newBundle,
+                                                installPath: installPath)
         try process.run()
         // Intentionally not waited on — it must outlive this process.
         return process

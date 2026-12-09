@@ -3,9 +3,6 @@
 app_name    := "Markee"
 app_bundle  := app_name + ".app"
 config      := "release"
-bin         := ".build/release/" + app_name
-preview_bin := ".build/release/MarkeeQuickLookPreview"
-thumb_bin   := ".build/release/MarkeeQuickLookThumbnail"
 installed   := "/Applications/" + app_bundle
 bundle_id   := "com.markee.preview"
 lsregister  := "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
@@ -28,36 +25,10 @@ icon:
 fetch-vendor:
     ./scripts/fetch-vendor.sh
 
-# Build the signed Markee.app bundle (vendor + binaries + Quick Look extensions).
-app: fetch-vendor build icon
-    #!/usr/bin/env bash
-    set -euo pipefail
-    rm -rf {{app_bundle}}
-    mkdir -p {{app_bundle}}/Contents/MacOS
-    mkdir -p {{app_bundle}}/Contents/Resources
-    cp {{bin}} {{app_bundle}}/Contents/MacOS/{{app_name}}
-    cp Resources/Info.plist {{app_bundle}}/Contents/Info.plist
-    cp Resources/AppIcon.icns {{app_bundle}}/Contents/Resources/AppIcon.icns
-    cp Resources/DocIcon.icns {{app_bundle}}/Contents/Resources/DocIcon.icns
-    cp -R Resources/web {{app_bundle}}/Contents/Resources/
-    cp -R Resources/cli {{app_bundle}}/Contents/Resources/
-    cp "Resources/Support Markee.md" "{{app_bundle}}/Contents/Resources/Support Markee.md"
-    cp LICENSE {{app_bundle}}/Contents/Resources/LICENSE
-    cp THIRD-PARTY-NOTICES.md {{app_bundle}}/Contents/Resources/THIRD-PARTY-NOTICES.md
-    # Quick Look extensions into Contents/PlugIns/
-    mkdir -p {{app_bundle}}/Contents/PlugIns/QuickLookPreview.appex/Contents/MacOS
-    mkdir -p {{app_bundle}}/Contents/PlugIns/QuickLookPreview.appex/Contents/Resources
-    cp {{preview_bin}} {{app_bundle}}/Contents/PlugIns/QuickLookPreview.appex/Contents/MacOS/MarkeeQuickLookPreview
-    cp Resources/QuickLookPreview-Info.plist {{app_bundle}}/Contents/PlugIns/QuickLookPreview.appex/Contents/Info.plist
-    cp -R Resources/web {{app_bundle}}/Contents/PlugIns/QuickLookPreview.appex/Contents/Resources/
-    mkdir -p {{app_bundle}}/Contents/PlugIns/QuickLookThumbnail.appex/Contents/MacOS
-    mkdir -p {{app_bundle}}/Contents/PlugIns/QuickLookThumbnail.appex/Contents/Resources
-    cp {{thumb_bin}} {{app_bundle}}/Contents/PlugIns/QuickLookThumbnail.appex/Contents/MacOS/MarkeeQuickLookThumbnail
-    cp Resources/QuickLookThumbnail-Info.plist {{app_bundle}}/Contents/PlugIns/QuickLookThumbnail.appex/Contents/Info.plist
-    cp -R Resources/web {{app_bundle}}/Contents/PlugIns/QuickLookThumbnail.appex/Contents/Resources/
-    # Sign: Developer ID + Hardened Runtime when available, ad-hoc otherwise.
-    ./scripts/sign-app.sh {{app_bundle}}
-    echo "Built {{app_bundle}} (not installed — run \`just install\` to replace {{installed}})"
+# Build the signed Markee.app bundle (vendor + binaries + icons + Quick Look
+# extensions). The script is the one definition; release.yml calls it directly.
+app:
+    ./scripts/build-app.sh
 
 # Build, then replace /Applications/Markee.app (quits a running instance first).
 # The only recipe besides clean-install that touches the installed copy: an
@@ -97,9 +68,10 @@ test: test-swift test-js
 test-swift:
     swift test
 
-# JS helper, render-snapshot/source-line, wiki-link, reflow and Quick Edit tests.
+# Every Node suite under Tests/ (helpers, render snapshot, wiki-links, reflow,
+# Quick Edit, CI/release config checks).
 test-js:
-    node --test Tests/util.test.js Tests/render.test.js Tests/wikilink.test.js Tests/reflow.test.js Tests/quickedit.test.js
+    node --test Tests/*.test.js
 
 # Remove build products and the vendored JS libraries.
 clean:

@@ -72,6 +72,9 @@ All notable changes to Markee are documented here. Format roughly follows
   no longer stall the preview; workspace files are read off the main thread.
 - Quick Look previews of very large (over 10 MB) or pathological Markdown
   files fall back to the system preview instead of spinning indefinitely.
+- Releases are now checked against the same signature requirement installed
+  copies use to accept updates, so a wrongly signed build can no longer ship
+  and break auto-update.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media
@@ -82,6 +85,11 @@ All notable changes to Markee are documented here. Format roughly follows
   default for Return and Esc, and binds Discard Changes to ⌘D.
 - The right-click menu no longer offers Reload, Open … in New Window or
   Download items, which blanked the preview or did nothing.
+- Releases are built with a pinned Xcode and checked for matching app and
+  extension versions before building, and the signing step no longer
+  installs third-party tools.
+- Build: vendored library downloads retry transient failures and refuse
+  non-HTTPS redirects; CI also lints shell scripts and workflows.
 
 ## [1.3.0] — 2026-10-30
 

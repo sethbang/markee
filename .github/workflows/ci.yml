@@ -12,31 +12,66 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: SwiftLint
     runs-on: macos-15
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install SwiftLint
-        run: brew install swiftlint
+      - name: App and extension plist versions match
+        run: ./scripts/check-plist-versions.sh
+
+      - name: Install linters
+        run: brew install swiftlint shellcheck actionlint
 
       - name: Lint
         run: swiftlint lint --strict Sources Tests
 
+      - name: ShellCheck
+        run: shellcheck scripts/*.sh Resources/cli/markee
+
+      - name: actionlint
+        run: actionlint
+
   build-test:
     name: Build + test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     # Build across the current hosted macOS images (all Apple Silicon). The
     # macOS 13 floor (LSMinimumSystemVersion) is enforced at compile time, not
     # by the runner OS — building on a newer runner still targets macOS 13+.
     strategy:
       fail-fast: false
+      # The macos-15 leg pins the Xcode release.yml ships with (keep the two
+      # in step); the macos-26 leg tracks that image's default Xcode.
       matrix:
-        os: [macos-15, macos-26]
+        include:
+          - os: macos-15
+            xcode: /Applications/Xcode_16.4.app
+          - os: macos-26
+            xcode: ''
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        if: matrix.xcode != ''
+        env:
+          XCODE: ${{ matrix.xcode }}
+        run: |
+          if [ ! -d "$XCODE" ]; then
+            echo "::error::$XCODE is not on this runner image; pick one it ships."
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
 
       - name: Install just
         run: brew install just
@@ -53,6 +88,8 @@ jobs:
       - name: Show toolchain
         run: |
           xcode-select -p
+          echo "DEVELOPER_DIR=${DEVELOPER_DIR:-<image default>}"
+          xcodebuild -version
           swift --version
           node --version
 
@@ -63,6 +100,7 @@ jobs:
       # under lldb to print every thread's backtrace at the crash.
       - name: Backtrace a test crash
         if: failure()
+        timeout-minutes: 10
         run: |
           XCTEST=$(xcrun --find xctest)
           BUNDLE=$(find .build -name 'MarkeePackageTests.xctest' -maxdepth 4 | head -1)

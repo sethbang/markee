@@ -29,6 +29,13 @@ docs/superpowers/
 .env.*
 !.env.example
 
+# Secrets: signing certificates, notary API keys, keychains, profiles
+*.p12
+*.p8
+*.cer
+*.keychain-db
+*.mobileprovision
+
 # Playwright MCP scratch output
 .playwright-mcp/
 
