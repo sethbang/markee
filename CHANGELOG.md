@@ -60,6 +60,22 @@ All notable changes to Markee are documented here. Format roughly follows
 - Code fences in a language the highlighter doesn't recognise (such as `dot`
   or `log`) now show as plain text instead of being coloured as some other
   language, and large unlabelled code blocks no longer slow down every save.
+- A document that exists but can't be read (for example a linked file with
+  no read permission) no longer makes the window re-render several times a
+  second; Markee retries with backoff and picks the file up as soon as it
+  becomes readable.
+- Open in Editor no longer stays broken for the whole session when your
+  login shell is slow to start, and finds editors installed while Markee is
+  running.
+- Export HTML now embeds the document's local images.
+- Very large or special files (pipes, devices) referenced from a document
+  no longer stall the preview; workspace files are read off the main thread.
+- Quick Look previews of very large (over 10 MB) or pathological Markdown
+  files fall back to the system preview instead of spinning indefinitely.
+
+### Added
+- Local audio and video embedded in a document are served with proper media
+  types and support seeking.
 
 ### Changed
 - The Quick Edit discard prompt names the file, makes Keep Editing the

@@ -26,7 +26,8 @@ public final class WebRenderer: NSObject, WKScriptMessageHandler, WKNavigationDe
     ///     `markee-doc://` URLs resolve against it (sandbox permitting).
     ///   - webRoot: override for the bundle's `web/` directory (tests only).
     public init(docRoot: URL, webRoot: URL? = nil) {
-        self.docHandler = DocSchemeHandler(docRoot: docRoot)
+        // Quick Look extensions run under tight memory limits.
+        self.docHandler = DocSchemeHandler(docRoot: docRoot, maxResponseBytes: 32 * 1024 * 1024)
         self.bundleHandler = webRoot.map(BundleSchemeHandler.init(webRoot:)) ?? BundleSchemeHandler()
 
         let config = WKWebViewConfiguration()

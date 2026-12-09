@@ -40,10 +40,15 @@ two Quick Look extensions under `Contents/PlugIns/`.
     remote-load block list, template-pinned navigation, throwing `render`)
   - `WeakScriptMessageHandler.swift` — weak trampoline every `markee`
     message-handler registration goes through (avoids the retain cycle)
-  - `SchemeHandlers.swift` — `markee-app://` (bundle resources) and
-    `markee-doc://` (rooted at the workspace root; each document keeps its own
-    `<base href>` so relative links still resolve — path traversal above the
-    root blocked by `resolveSandboxed`)
+  - `SchemeHandlers.swift` — `markee-app://` (bundle resources, served
+    synchronously on purpose: small, trusted files) and `markee-doc://`
+    (rooted at the workspace root; each document keeps its own `<base href>`
+    so relative links still resolve — path traversal above the root blocked
+    by `resolveSandboxed`). `markee-doc` reads run off the main thread on a
+    width-limited queue, refuse non-regular files (403), honour single
+    `Range` requests (206 chunks capped by `maxRangeBytes`) and refuse
+    whole-file reads over `maxResponseBytes` (413; lower in Quick Look);
+    nothing is delivered to a task after WebKit stops it.
   - `FileReader.swift` — encoding-tolerant reader (`readDecodedFile` returns
     the detected encoding + BOM so write-back is byte-compatible)
   - `Timeout.swift`, `ThumbnailLayout.swift` — async-timeout and thumbnail
@@ -217,11 +222,19 @@ two Quick Look extensions under `Contents/PlugIns/`.
   (`app.js`) as a `<meta>` CSP with `default-src 'none'`, no `script-src`,
   and `base-uri`/`form-action 'none'`. Never loosen its script/form/base
   rules; anything the export emits must fit it (no inline script for
-  KaTeX/Mermaid, fonts only as `data:` URLs). `img-src`/`media-src` allow
-  `file:` because local images the export can't inline (its cross-origin
-  fetch of `markee-doc:` fails) stay relative to the exported file.
-  `test_exportCarriesScriptBlockingCSP` and
-  `test_exportedLocalImageStillLoadsBesideTheFile` cover it.
+  KaTeX/Mermaid, fonts only as `data:` URLs). The export inlines local
+  images by fetching them cross-origin from `markee-doc:`, which works only
+  because `DocFileResponse.read` sends `Access-Control-Allow-Origin` on
+  image responses: only when the RESOLVED (post-symlink) file's UTType
+  conforms to `.image` (a `leak.png` symlink to `notes.md` gets none), and
+  always the fixed `DocSchemeHandler.exportOrigin` (derived from
+  `BundleSchemeHandler.scheme`), never an echo of the request's `Origin`.
+  Never widen it to text/Markdown/JSON or other types: a document could then
+  pull arbitrary workspace files into an HTML file the user shares. Anything
+  the export can't inline stays relative, which is why `img-src`/`media-src`
+  allow `file:`. `test_exportCarriesScriptBlockingCSP`,
+  `test_exportedLocalImageStillLoadsBesideTheFile` and
+  `DocSchemeHandlerServingTests.test_corsHeaderOnlyOnImages` cover it.
   Raw HTML can also clobber `document.*` through named elements (`<img
   name=getElementById>`, `<form name=body>`, `<object id=…>`):
   `dropClobberingNames` (checked against `DOC_PROTO`, captured at script
