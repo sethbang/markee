@@ -69,5 +69,5 @@ done
 echo "sign-app: signing $APP"
 codesign "${SIGN_ARGS[@]}" "$APP"
 
-codesign --verify --strict --verbose=2 "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 echo "sign-app: done ($APP)"

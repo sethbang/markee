@@ -1,8 +1,10 @@
 name: Release
 
-# Triggered by pushing a version tag (v*). Builds Markee.app from the tagged
-# commit, Developer-ID-signs and notarizes it, zips it, and publishes a GitHub
-# Release with the zip attached and the matching CHANGELOG.md section as body.
+# Triggered by pushing a version tag (v*). `verify` (read-only token, no
+# secrets) checks the tag and runs lint + tests; `release` then builds
+# Markee.app from the tagged commit, Developer-ID-signs and notarizes it, zips
+# it, and publishes a GitHub Release with the zip attached and the matching
+# CHANGELOG.md section as body.
 
 on:
   push:
@@ -10,20 +12,21 @@ on:
       - 'v*'
 
 permissions:
-  contents: write  # needed to create releases
+  contents: read
 
 jobs:
-  release:
-    name: Build + notarize + publish Markee.app
+  verify:
+    name: Verify tag + lint + test
     runs-on: macos-15
-    # Signing/notary secrets live in the `release` environment; give it
-    # required reviewers (Settings ▸ Environments) so a pushed tag alone can't
-    # sign and publish.
-    environment: release
+    timeout-minutes: 45
+    env:
+      # Pinned release toolchain; ci.yml's macos-15 leg uses the same one.
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # full history for the on-main check below
+          persist-credentials: false
 
       - name: Require the tagged commit to be on main
         run: |
@@ -33,6 +36,19 @@ jobs:
             exit 1
           fi
 
+      - name: Verify plist versions match each other and the tag
+        run: ./scripts/check-plist-versions.sh --tag "$GITHUB_REF_NAME"
+
+      - name: Show toolchain
+        run: |
+          xcode-select -p
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR"
+          xcodebuild -version
+          swift --version
+          node --version
+
+      # Homebrew tools run only here: this job holds no secrets and a
+      # read-only token.
       - name: Install SwiftLint
         run: brew install swiftlint
 
@@ -53,6 +69,51 @@ jobs:
 
       - name: Test
         run: just test
+
+  release:
+    name: Build + notarize + publish Markee.app
+    needs: verify
+    runs-on: macos-15
+    timeout-minutes: 60
+    # Signing/notary secrets live in the `release` environment; give it
+    # required reviewers (Settings ▸ Environments) so a pushed tag alone can't
+    # sign and publish.
+    environment: release
+    permissions:
+      contents: write  # needed to create releases
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    # Runs only system tools and this repo's scripts (no Homebrew, no just):
+    # the signing keychain is unlocked for most of this job.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # full history for the on-main check below
+          persist-credentials: false
+
+      - name: Require the tagged commit to be on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag ${GITHUB_REF_NAME} points at a commit that isn't on main."
+            exit 1
+          fi
+
+      - name: Show toolchain
+        run: |
+          xcode-select -p
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR"
+          xcodebuild -version
+          swift --version
+
+      - name: Cache vendored JS/CSS
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: Resources/web/vendor
+          key: vendor-${{ runner.os }}-${{ hashFiles('scripts/fetch-vendor.sh', 'scripts/vendor.sha256') }}
+
+      - name: Fetch + verify vendor (downloads only what the cache lacks)
+        run: ./scripts/fetch-vendor.sh
 
       - name: Import Developer ID certificate
         env:
@@ -88,7 +149,7 @@ jobs:
           echo "MARKEE_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
 
       - name: Build app bundle (Developer ID signed)
-        run: just app
+        run: ./scripts/build-app.sh
 
       - name: Verify bundle layout
         run: |
@@ -106,19 +167,8 @@ jobs:
           fi
           echo "Markee.app carries a non-ad-hoc signature."
 
-      - name: Verify Info.plist version matches tag
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          # Strip any pre-release suffix so a tag like v1.0.0-rc.1 still
-          # validates against Info.plist 1.0.0 (lets you dry-run this workflow
-          # with an -rc tag before the real release).
-          BASE_VERSION="${TAG_VERSION%%-*}"
-          PLIST_VERSION=$(defaults read "$PWD/Markee.app/Contents/Info" CFBundleShortVersionString)
-          echo "Tag: $TAG_VERSION (base $BASE_VERSION), Info.plist: $PLIST_VERSION"
-          if [ "$BASE_VERSION" != "$PLIST_VERSION" ]; then
-            echo "::error::Tag $TAG_VERSION does not match Info.plist version $PLIST_VERSION. Bump Resources/Info.plist before tagging."
-            exit 1
-          fi
+      - name: Verify signed bundle against the updater's requirement
+        run: ./scripts/verify-update-requirement.sh Markee.app
 
       - name: Notarize and staple
         env:
@@ -134,6 +184,9 @@ jobs:
           echo "$NOTARY_KEY_P8" | base64 --decode > "$KEY_PATH"
           export NOTARY_KEY_P8_PATH="$KEY_PATH"
           ./scripts/notarize-app.sh Markee.app
+
+      - name: Verify stapled bundle against the updater's requirement
+        run: ./scripts/verify-update-requirement.sh Markee.app
 
       - name: Zip Markee.app
         run: |

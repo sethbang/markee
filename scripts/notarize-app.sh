@@ -50,7 +50,7 @@ echo "notarize-app: submitting to Apple (this can take a few minutes)..."
 # success is decided by the reported status, not notarytool's exit code
 # (its exit semantics for a rejected submission are not reliable).
 set +e
-SUBMIT_OUTPUT=$(xcrun notarytool submit "$ZIP" "${CRED_ARGS[@]}" --wait 2>&1)
+SUBMIT_OUTPUT=$(xcrun notarytool submit "$ZIP" "${CRED_ARGS[@]}" --wait --timeout 30m 2>&1)
 SUBMIT_RC=$?
 set -e
 echo "$SUBMIT_OUTPUT"

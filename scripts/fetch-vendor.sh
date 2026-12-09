@@ -23,8 +23,14 @@ fetch() {
         return 0
     fi
     echo "  $(basename "$out") ← $url"
-    curl -fsSL "$url" -o "$out.tmp"
-    mv "$out.tmp" "$out"
+    local tmp="$out.tmp"
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+        --retry 3 --retry-all-errors "$url" -o "$tmp"; then
+        rm -f "$tmp"
+        echo "ERROR: download failed: $url" >&2
+        exit 1
+    fi
+    mv "$tmp" "$out"
 }
 
 echo "Fetching markdown-it and plugins…"

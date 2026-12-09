@@ -124,6 +124,16 @@ final class StagedBundleValidationTests: XCTestCase {
         return app
     }
 
+    /// release.yml checks the shipped bundle against this file; it must be the
+    /// exact requirement installed copies enforce.
+    func test_releaseRequirementFileMatchesUpdater() throws {
+        let file = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("scripts/update-requirement.txt")
+        let text = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertEqual(text, Updater.updateRequirement + "\n")
+    }
+
     func test_productionRequirementRejectsAdHocBundle() throws {
         let app = try makeBundle(id: "com.markee.preview", sign: true)
         XCTAssertThrowsError(try Updater.validateStagedBundle(app, expectedVersion: AppVersion("2.0.0")!))
@@ -195,13 +205,38 @@ final class SwapScriptTests: XCTestCase {
     }
 
     private func runSwap(new: URL, dest: URL) throws -> Int32 {
-        let script = dir.appendingPathComponent("swap.sh")
+        try runSwap(pid: try deadPID(), new: new, dest: dest)
+    }
+
+    private func runSwap(pid: String, new: URL, dest: URL, extra: [String] = [],
+                         path: String? = nil) throws -> Int32 {
+        let p = try startSwap(pid: pid, new: new, dest: dest, extra: extra, path: path)
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+
+    private func startSwap(pid: String, new: URL, dest: URL, extra: [String] = [],
+                           path: String? = nil) throws -> Process {
+        let script = dir.appendingPathComponent("swap-\(UUID().uuidString).sh")
         try Updater.swapScript.write(to: script, atomically: true, encoding: .utf8)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/bash")
-        p.arguments = [script.path, try deadPID(), new.path, dest.path, "/usr/bin/true"]
-        try p.run(); p.waitUntilExit()
-        return p.terminationStatus
+        p.arguments = [script.path, pid, new.path, dest.path, "/usr/bin/true"] + extra
+        if let path { p.environment = ["PATH": path] }
+        try p.run()
+        return p
+    }
+
+    private func liveSleep(_ seconds: String) throws -> Process {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        p.arguments = [seconds]
+        try p.run()
+        return p
+    }
+
+    private func marker(_ app: URL) -> String? {
+        try? String(contentsOf: app.appendingPathComponent("marker"), encoding: .utf8)
     }
 
     private func makeApp(_ url: URL, marker: String) throws {
@@ -230,6 +265,110 @@ final class SwapScriptTests: XCTestCase {
         XCTAssertEqual(try runSwap(new: missing, dest: dest), 1)
         XCTAssertEqual(try String(contentsOf: dest.appendingPathComponent("marker"), encoding: .utf8), "old")
         XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path + ".old"))
+    }
+
+    func test_waitsForRunningAppToExitBeforeSwapping() throws {
+        let new = dir.appendingPathComponent("staging/Markee.app")
+        let dest = dir.appendingPathComponent("Applications/Markee.app")
+        try makeApp(new, marker: "new")
+        try makeApp(dest, marker: "old")
+
+        // The stand-in app only exits when the test kills it, so the swap can't
+        // race the assertions in either direction.
+        let app = try liveSleep("60")
+        defer { if app.isRunning { app.terminate() } }
+        let swap = try startSwap(pid: String(app.processIdentifier), new: new, dest: dest)
+        defer { if swap.isRunning { swap.terminate() } }
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertTrue(swap.isRunning, "helper must keep waiting while the app runs")
+        XCTAssertEqual(marker(dest), "old")
+
+        app.terminate()
+        app.waitUntilExit()
+        swap.waitUntilExit()
+        XCTAssertEqual(swap.terminationStatus, 0)
+        XCTAssertEqual(marker(dest), "new")
+    }
+
+    func test_appThatNeverQuitsLeavesInstalledCopyUntouched() throws {
+        let new = dir.appendingPathComponent("staging/Markee.app")
+        let dest = dir.appendingPathComponent("Applications/Markee.app")
+        try makeApp(new, marker: "new")
+        try makeApp(dest, marker: "old")
+
+        let app = try liveSleep("60")
+        defer { app.terminate() }
+        // PATH=/bin keeps osascript (/usr/bin) out of reach, so the give-up
+        // alert fails silently instead of blocking the test on a modal.
+        XCTAssertEqual(try runSwap(pid: String(app.processIdentifier), new: new, dest: dest,
+                                   extra: ["2"], path: "/bin"), 3)
+        XCTAssertTrue(app.isRunning)
+        XCTAssertEqual(marker(dest), "old")
+        XCTAssertEqual(marker(new), "new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path + ".old"))
+    }
+
+    func test_productionHelperWaitsAboutAMinuteBeforeGivingUp() {
+        XCTAssertTrue(Updater.swapScript.contains(#"MAXWAIT="${5:-300}""#))
+        XCTAssertTrue(Updater.swapScript.contains("sleep 0.2"))
+        let argv = Updater.swapHelperArguments(script: URL(fileURLWithPath: "/tmp/s.sh"),
+                                               newBundle: URL(fileURLWithPath: "/tmp/new/Markee.app"),
+                                               installPath: "/Applications/Markee.app")
+        XCTAssertEqual(argv, ["/tmp/s.sh", String(ProcessInfo.processInfo.processIdentifier),
+                              "/tmp/new/Markee.app", "/Applications/Markee.app"],
+                       "no relaunch or wait override in production")
+    }
+
+    func test_unwritableInstallFolderFailsWithoutTouchingInstalledCopy() throws {
+        let new = dir.appendingPathComponent("staging/Markee.app")
+        let parent = dir.appendingPathComponent("Applications")
+        let dest = parent.appendingPathComponent("Markee.app")
+        try makeApp(new, marker: "new")
+        try makeApp(dest, marker: "old")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+        }
+
+        XCTAssertEqual(try runSwap(new: new, dest: dest), 1)
+        XCTAssertEqual(marker(dest), "old")
+        XCTAssertEqual(marker(new), "new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dest.path + ".old"))
+    }
+}
+
+final class UpdateCheckDecisionTests: XCTestCase {
+    private func decide(latest: String, tag: String? = nil, current: String,
+                        skipped: String? = nil, userInitiated: Bool) -> UpdateCheckDecision {
+        Updater.checkDecision(latest: AppVersion(latest)!, tagName: tag ?? latest,
+                              current: AppVersion(current)!, skippedTag: skipped,
+                              userInitiated: userInitiated)
+    }
+
+    private struct Row {
+        let latest: String, current: String, skipped: String?, user: Bool, want: UpdateCheckDecision
+        init(_ latest: String, _ current: String, _ skipped: String?, _ user: Bool, _ want: UpdateCheckDecision) {
+            (self.latest, self.current, self.skipped, self.user, self.want) = (latest, current, skipped, user, want)
+        }
+    }
+
+    func test_decisionTable() {
+        let cases: [Row] = [
+            Row("v1.2.0", "1.2.0", nil, true, .upToDate),
+            Row("v1.2.0", "1.2.0", nil, false, .skip),
+            Row("v1.1.0", "1.2.0", nil, true, .upToDate),
+            Row("v1.1.0", "1.2.0", nil, false, .skip),
+            Row("v1.3.0", "1.2.0", nil, true, .offer),
+            Row("v1.3.0", "1.2.0", nil, false, .offer),
+            Row("v1.3.0", "1.2.0", "v1.3.0", false, .skip),
+            Row("v1.3.0", "1.2.0", "v1.3.0", true, .offer),
+            Row("v1.4.0", "1.2.0", "v1.3.0", false, .offer),
+            Row("v1.2.0", "1.2.0", "v1.2.0", true, .upToDate),
+        ]
+        for c in cases {
+            XCTAssertEqual(decide(latest: c.latest, current: c.current, skipped: c.skipped, userInitiated: c.user),
+                           c.want, "\(c)")
+        }
     }
 }
 
