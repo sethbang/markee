@@ -84,6 +84,11 @@ clean:
 _quit:
     @osascript -e 'tell application "Markee" to quit' 2>/dev/null || true
 
+# (private) Refuse unless .env.local names the Polar sandbox; reset-sandbox
+# runs it before anything is quit or wiped.
+_sandbox-guard:
+    @./scripts/check-sandbox-env.sh .env.local
+
 # (private) Wipe ALL persisted Markee state — the entire defaults domain.
 _wipe:
     @defaults delete {{bundle_id}} 2>/dev/null || true
@@ -99,10 +104,10 @@ reset-nudges: _quit app _wipe
     MARKEE_FORCE_NUDGES=1 ./{{app_bundle}}/Contents/MacOS/{{app_name}}
 
 # Like reset-nudges, but point at the Polar sandbox (sources .env.local) for licensing tests.
-reset-sandbox: _quit app _wipe
+reset-sandbox: _sandbox-guard _quit app _wipe
     #!/usr/bin/env bash
     set -euo pipefail
-    set -a; [ -f .env.local ] && source .env.local; set +a
+    set -a; source .env.local; set +a
     echo "Wiped {{bundle_id}}; relaunching against Polar sandbox (${MARKEE_POLAR_BASE_URL:-<unset>})…"
     MARKEE_FORCE_NUDGES=1 ./{{app_bundle}}/Contents/MacOS/{{app_name}}
 

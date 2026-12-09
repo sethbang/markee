@@ -122,6 +122,16 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    /// Validate and store a typed "Other editor command". Returns the message
+    /// to show when refused (the stored value is then left alone).
+    @discardableResult
+    func commitEditorCommand(_ text: String) -> String? {
+        let name = text.trimmingCharacters(in: .whitespaces)
+        if let message = EditorLauncher.validationMessage(for: name) { return message }
+        if name != editorOverride { editorOverride = name }
+        return nil
+    }
+
     // MARK: - Payload
 
     func payload() -> [String: Any] {

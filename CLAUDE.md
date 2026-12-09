@@ -15,18 +15,18 @@ just app            # builds Markee.app at the repo root (never touches /Applica
 just run            # builds + opens
 just reset          # wipe ALL local state + relaunch a fresh, un-licensed install
 just reset-nudges   # like reset, but force the supporter nudges on immediately (no grace period)
-just reset-sandbox  # like reset-nudges, but point at the Polar sandbox (sources .env.local) for licensing tests
+just reset-sandbox  # like reset-nudges, but point at the Polar sandbox (sources .env.local; refuses before wiping unless it names a sandbox URL + org) for licensing tests
 just clean-install  # full from-scratch: remove + rebuild + reinstall + wipe + relaunch
-just test           # swift test + node --test (util, render, wikilink, reflow, quickedit, ci-config .test.js)
+just test           # swift test + node --test Tests/*.test.js
 just dev            # launch with the Debug menu (MARKEE_DEV_TOOLS=1) + forced nudge/supporter state
 just install        # builds, quits Markee, replaces /Applications/Markee.app
 just notarize       # builds, signs, notarizes, and staples (see "Signing & notarization")
 ```
 
-Swift tests need full Xcode — the Command Line Tools have no XCTest, so if
+Swift tests need full Xcode — the Command Line Tools have no XCTest. Only if
 `xcode-select -p` points at CommandLineTools, prefix with
-`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` (same for
-`swiftlint`). Never run `just reset*`/`clean-install` casually: see the
+`DEVELOPER_DIR="$(ls -d /Applications/Xcode*.app | head -1)/Contents/Developer"`
+(same for `swiftlint`), or run `sudo xcode-select -s` once. Never run `just reset*`/`clean-install` casually: see the
 Polar activation note under invariants.
 
 `swift build` alone produces just the executables in `.build/`; `just app`
@@ -62,11 +62,15 @@ two Quick Look extensions under `Contents/PlugIns/`.
     and the workspace search palette, and handles export-HTML/PDF, print, zoom,
     settings push, window pinning, open-in-editor, and task-toggle write-back
   - `PreviewView.swift` — SwiftUI view: titlebar + sidebar (outline/files) +
-    WebView, plus the workspace search palette overlay
+    WebView, plus the workspace search palette overlay (↑/↓ move
+    `searchSelection` via a window-scoped `NSEvent` keyDown monitor, since
+    `onKeyPress` needs macOS 14; it passes keys through during IME
+    composition; ↩ opens the selected row)
   - `WorkspaceModel.swift` / `NavigationHistory.swift` / `WorkspaceSearch.swift`
     — Phase 5 docs-navigation units: the workspace root + `.md` index + file
     tree (`ObservableObject`), the pure back/forward stack, and full-text
-    search with a pure ranking function. `PreviewController` wires them together.
+    search with pure ranking and palette-selection (`movedSelection`, clamped)
+    functions. `PreviewController` wires them together.
   - `FileWatcher.swift` — kqueue-backed (DispatchSource) with atomic-save
     reattach logic
   - `SupportNudgeState.swift` / `SupportController.swift` / `SupportViews.swift`
@@ -157,13 +161,17 @@ two Quick Look extensions under `Contents/PlugIns/`.
     `quick-edit.js` (it extends `window.markee`, so it loads after `app.js`)
   - `app.js` — IIFE wrapping `render`, `scrollToHeading`, `exportStandalone`,
     `reflow`, `renderedText`, `setZoom`, `applySettings`, `find`/`clearFind`,
-    `toast`, `setEditStandIn` (the open Quick Edit stands in for a heading
-    it hides, for scrolling and the active-heading pick), `setTaskChecked`
+    `toast`, `selectedText` (seeds ⌘E Use Selection for Find),
+    `setEditStandIn` (the open Quick Edit stands in for a heading it hides,
+    for scrolling and the active-heading pick), `setTaskChecked`
     (Swift resets a refused click's box during a Quick Edit), `isReadOnly` (read by
     `quick-edit.js`), plus the task-toggle, `#fragment` and in-window `.md`-link
     navigation handlers. Exposes `window.markee`.
   - `util.js` — pure helpers (`slugify`, `pickActiveHeading`, find/selection
-    and currency-mask helpers), UMD so Node can require them for tests
+    and currency-mask helpers, `scrollBehavior`), UMD so Node can require
+    them for tests. Every `app.js` `scrollIntoView`/`scrollTo` with options
+    passes `behavior: scrollBehavior()` so Reduce Motion is honoured
+    (`theme.test.js` enforces it)
   - `render-core.js` — markdown-it pipeline construction (`createRenderer`,
     `splitFrontMatter`/`stripFrontMatter`, `escapeHtml`, `isSelfContainedHtml`,
     the source-range `data-line`/`data-line-end` stamping and the
@@ -178,7 +186,14 @@ two Quick Look extensions under `Contents/PlugIns/`.
   - `reflow.js` — Copy Reflowed Markdown (⌥⌘C): unwraps soft-wrapped
     paragraphs using the same markdown-it parse; exposes `window.markeeReflow`
   - `theme.css` — built-in light/dark theme; code blocks and Quick Edit's
-    code-mode editor share `--markee-code-font` / `--markee-code-size`
+    code-mode editor share `--markee-code-font` / `--markee-code-size`. Text
+    tokens (`--fg-dim` included) stay >=4.5:1 on their background in both
+    themes, non-text >=3:1; the vendored highlight.js sheets load after it and
+    own the code-block background and token colours. Keyboard focus,
+    reduced-motion and Increase Contrast rules live here too.
+    `ThemeContrastTests` measures the painted colours in WebKit (forced
+    light/dark); `Tests/theme.test.js` pins the a11y rules, keeps the two dark
+    token blocks identical and checks the Increase Contrast and print ratios.
   - `vendor/` — fetched libs; **gitignored**
 - `Resources/Info.plist`, `Resources/QuickLookPreview-Info.plist`,
   `Resources/QuickLookThumbnail-Info.plist` — app and extension bundle plists
@@ -192,18 +207,22 @@ two Quick Look extensions under `Contents/PlugIns/`.
   (the one bundle-assembly definition behind `just app` and the release job),
   `sign-app.sh`, `notarize-app.sh`, `check-plist-versions.sh` (the three
   `Resources/*Info.plist` must share CFBundleShortVersionString and
-  CFBundleVersion; `--tag` also matches them to a release tag)
+  CFBundleVersion; `--tag` also matches them to a release tag),
+  `check-sandbox-env.sh` (the `reset-sandbox` guard: the env file must exist,
+  name a `sandbox` base URL and a non-empty org ID)
 - `scripts/update-requirement.txt` + `verify-update-requirement.sh` — the
   updater's code requirement for the release pipeline, and the check of a
   built bundle against it
 - `scripts/vendor.sha256` — SHA-256 manifest of every vendored file;
   `fetch-vendor.sh` fails on mismatch
 - `Tests/MarkeeTests/`, `Tests/MarkeeKitTests/` — Swift unit tests;
-  `Tests/{util,render,wikilink,reflow,quickedit}.test.js` — Node `--test` suites
+  `Tests/{util,render,wikilink,reflow,quickedit,theme}.test.js` — Node `--test` suites
   (helpers, render snapshot + source lines + attrs allowlist, wiki-links,
-  reflow); `Tests/snapshots/sample.html` is the render golden;
+  reflow, page a11y rules); `Tests/snapshots/sample.html` is the render golden;
   `Tests/ci-config.test.js` pins the workflow hardening below and the plist
-  version check. Performance tests use `Tests/support/scaling.js`
+  version check; `Tests/docs.test.js` keeps SECURITY/CONTRIBUTING/README in
+  step with the code (bridge kinds, export CSP, reveal-in-Finder types,
+  licenses) and pins the sandbox guard. Performance tests use `Tests/support/scaling.js`
   (`assertNearLinear`: 4x input must cost well under a quadratic's 16x),
   never a wall-clock budget, which flakes on a loaded runner and can block a
   release (`verify` runs `just test`)
@@ -213,7 +232,10 @@ two Quick Look extensions under `Contents/PlugIns/`.
   notarized release)
 - `fixtures/sample.md` — exercises most rendering features
 - `site/` + `wrangler.toml` — the markee.sbang.dev landing page, deployed as
-  Cloudflare Workers static assets (`_headers` carries its CSP/HSTS)
+  Cloudflare Workers static assets (`_headers` carries its CSP/HSTS; its
+  `style-src` has no `'unsafe-inline'`, so no `style=`/`<style>` in any page,
+  and asset rules detach `/*`'s Cache-Control with `! Cache-Control`).
+  `Tests/site.test.js` pins headers, image hints, OG tags and copy
 
 ## How the JS↔Swift bridge works
 
@@ -346,8 +368,8 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `didSet` drives `SuddenTerminationGuard` from `needsDiscardConfirmation`, so
   every assignment toggles the process-wide sudden-termination count; that
   hold is what keeps Info.plist's `NSSupportsSuddenTermination` safe.
-  `onJSCall`, `writeFile`, `appBundleURL`, `discardPrompt` and the
-  `suddenTermination:` init parameter are test hooks.
+  `onJSCall`, `jsResult`, `writeFile`, `appBundleURL`, `discardPrompt`,
+  `onAnnounce`, `findPasteboard` and the `suddenTermination:` init parameter are test hooks.
 - **Renaming the app means updating four things in lockstep**: bundle id (`com.markee.preview`), URL schemes (`markee-app`, `markee-doc`), JS global (`window.markee`), and the `webkit.messageHandlers` name (`markee`).
 - **The custom titlebar relies on `WindowAccessor` flipping `titlebarAppearsTransparent` / `titleVisibility` / `.fullSizeContentView` on the host `NSWindow`.** SwiftUI's `.toolbar` modifier reintroduces a toolbar area — don't add it back. The traffic-light gutter in `MarkeeTitlebar` is reserved by `leftGutter: 78` and mirrored on the right; the centered filename's symmetric inset (`titleInset`) is derived from the gutter plus the toggle and chevron widths, so adding a titlebar control means adding its width there. The filename truncates (middle) rather than drawing under the controls.
 - **`pickActiveHeading` (util.js) and the IntersectionObserver (app.js) are paired.** The observer uses `rootMargin: "0px 0px -80% 0px"` to fire when a heading enters the top 20% of the viewport; the helper picks the last heading whose top is ≤ 20% of viewport height. If you change one, change the other to match.
@@ -365,7 +387,12 @@ two Quick Look extensions under `Contents/PlugIns/`.
   Custom Highlight API when available (Range-keyed — no DOM mutation, no
   Export/Print leak), falling back to `window.find`. Swift only drives it and
   reads `{kind:"findResult", current, total}` back. Do not reintroduce a
-  `<mark>`-mutation engine or call `webView.find` directly.
+  `<mark>`-mutation engine or call `webView.find` directly. ⌘E (Use Selection
+  for Find; Export HTML is ⌥⇧⌘E) reads `window.markee.selectedText`, seeds
+  `findQuery` and writes the system find pasteboard (`findPasteboard`).
+- **A new `errorBanner` is announced to VoiceOver** (`announcementRequested`
+  from its `didSet`, only when the text changes): the banner never takes
+  focus, so nothing else would read it.
 - **The two `Highlight` objects are registered once and mutated in place**
   (per-range `add`/`delete` in `applyFindHighlights`). Replacing them wholesale
   under the same registry key makes WebKit repaint only the *incoming* ranges'

@@ -75,10 +75,24 @@ All notable changes to Markee are documented here. Format roughly follows
 - Releases are now checked against the same signature requirement installed
   copies use to accept updates, so a wrongly signed build can no longer ship
   and break auto-update.
+- Dimmed text (completed tasks, code-language labels, broken wiki-links) and
+  the dark-mode checkbox tick now meet WCAG contrast.
+- The editor command in Settings now saves when you leave the field, not only
+  on Return.
+- The last row of the Files sidebar is no longer hidden under the window edge.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media
   types and support seeking.
+- Keyboard focus is now visible on checkboxes and the code and heading copy
+  buttons.
+- The preview respects Reduce Motion and Increase Contrast.
+- VoiceOver: icon-only buttons have labels, the font-size slider is labelled,
+  the Files sidebar reports folder and current-file state, and "copied"
+  confirmations and errors are announced. Error banners show their full text.
+- ↑/↓ and ↩ pick results in the workspace search palette.
+- ⌘E uses the selection for Find.
+- Update prompts show readable release notes and a Release Notes… button.
 
 ### Changed
 - The Quick Edit discard prompt names the file, makes Keep Editing the
@@ -90,6 +104,15 @@ All notable changes to Markee are documented here. Format roughly follows
   installs third-party tools.
 - Build: vendored library downloads retry transient failures and refuse
   non-HTTPS redirects; CI also lints shell scripts and workflows.
+- Export Standalone HTML moves to ⌥⇧⌘E (⌘E is now Use Selection for Find).
+- Docs: SECURITY.md now covers Quick Edit's bridge messages and write path,
+  the exported-HTML CSP and which file types are revealed in Finder; the
+  README's license summary names the MPL-2.0 and OFL components.
+- Development: `just reset-sandbox` refuses, before wiping anything, unless
+  `.env.local` points at the Polar sandbox.
+- Landing site: images and fonts cache as intended, off-screen screenshots
+  load lazily, link previews carry proper metadata, the editor count is
+  corrected to six, and the site's CSP no longer allows inline styles.
 
 ## [1.3.0] — 2026-10-30
 

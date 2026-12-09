@@ -150,8 +150,16 @@
         return out;
     }
 
+    // Takes matchMedia so it is asked per scroll: the system setting can
+    // change while a window is open.
+    function scrollBehavior(matchMedia) {
+        const reduce = typeof matchMedia === "function" &&
+            matchMedia("(prefers-reduced-motion: reduce)").matches;
+        return reduce ? "auto" : "smooth";
+    }
+
     return {
-        slugify, pickActiveHeading,
+        slugify, pickActiveHeading, scrollBehavior,
         codeLanguageFromClass, wordCount, readingMinutes,
         headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle,
         maskCurrencyDollars

@@ -20,11 +20,15 @@
     let isReadOnly = false;        // set per-render; gates navigation + chrome
     let currentFileName = "";      // set per-render; the export's <title>
 
+    const scrollBehavior = () => window.markeeUtil.scrollBehavior((q) => window.matchMedia(q));
+
+    // Unhidden before the text changes: a live region announces changes made
+    // while it is exposed, not text set while it was display:none.
     const showToast = (msg) => {
         const t = document.getElementById("toast");
         if (!t) return;
-        t.textContent = msg;
         t.hidden = false;
+        t.textContent = msg;
         clearTimeout(showToast._t);
         showToast._t = setTimeout(() => { t.hidden = true; }, 4500);
     };
@@ -418,7 +422,7 @@
 
     function scrollToHeading(id) {
         const el = document.getElementById(id);
-        if (el) headingBox(el).scrollIntoView({ behavior: "smooth", block: "start" });
+        if (el) headingBox(el).scrollIntoView({ behavior: scrollBehavior(), block: "start" });
     }
 
     // ---- lazy Mermaid -------------------------------------------------------
@@ -589,7 +593,7 @@
     function scrollRangeIntoView(range) {
         const rect = range.getBoundingClientRect();
         if (rect.top < 0 || rect.bottom > window.innerHeight) {
-            window.scrollTo({ top: window.scrollY + rect.top - window.innerHeight * 0.3, behavior: "smooth" });
+            window.scrollTo({ top: window.scrollY + rect.top - window.innerHeight * 0.3, behavior: scrollBehavior() });
         }
     }
 
@@ -883,6 +887,7 @@ ${cssParts.join("\n\n")}
         toast: showToast,
         find,
         clearFind,
+        selectedText: () => String(window.getSelection() || ""),
         setEditStandIn,
         setTaskChecked,
         isReadOnly: () => isReadOnly

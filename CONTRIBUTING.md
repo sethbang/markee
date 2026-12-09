@@ -21,10 +21,12 @@ just test           # Swift + JS tests
   hidden constraint, a subtle invariant, a workaround for a specific bug.
   Don't explain *what* well-named code already says.
 - Read `CLAUDE.md`'s "Non-obvious invariants" section before touching the
-  `FileWatcher`, task-list write-back, or the scheme handlers — there are a
-  few load-bearing behaviors that look incidental but aren't.
-- Keep the editor-agnostic identity intact. Markee is a *viewer*; editing
-  affordances should stay limited (the task-list checkboxes are the ceiling).
+  `FileWatcher`, task-list or Quick Edit write-back, or the scheme handlers —
+  there are a few load-bearing behaviors that look incidental but aren't.
+- Keep the editor-agnostic identity intact. Markee is a *viewer*: in-place
+  edits stay small (task toggles, Quick Edit of a single block) and always go
+  through the re-read-and-compare write path (`PreviewController.writeBack`);
+  anything larger belongs in the user's editor.
 
 ## Before opening a PR
 

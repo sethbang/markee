@@ -20,6 +20,7 @@ private struct GeneralSettingsView: View {
     @State private var installedEditors: [String] = []
     @State private var editorText: String = ""
     @State private var editorError: String?
+    @FocusState private var editorFieldFocused: Bool
 
     var body: some View {
         Form {
@@ -32,10 +33,10 @@ private struct GeneralSettingsView: View {
             }
             TextField("Other editor command:", text: $editorText, prompt: Text("e.g. code, zed"))
                 .textFieldStyle(.roundedBorder)
-                .onSubmit {
-                    let name = editorText.trimmingCharacters(in: .whitespaces)
-                    editorError = EditorLauncher.validationMessage(for: name)
-                    if editorError == nil { store.editorOverride = name }
+                .focused($editorFieldFocused)
+                .onSubmit(commitEditorText)
+                .onChange(of: editorFieldFocused) { focused in
+                    if !focused { commitEditorText() }
                 }
             if let editorError {
                 Text(editorError)
@@ -54,7 +55,13 @@ private struct GeneralSettingsView: View {
             EditorLauncher.invalidateMissing()
             EditorLauncher.availableEditors { installedEditors = $0 }
         }
+        // Closing the window doesn't always move focus first.
+        .onDisappear(perform: commitEditorText)
         .onChange(of: store.editorOverride) { editorText = $0 }
+    }
+
+    private func commitEditorText() {
+        editorError = store.commitEditorCommand(editorText)
     }
 }
 
@@ -77,9 +84,12 @@ private struct AppearanceSettingsView: View {
             }
 
             HStack {
-                Text("Base font size:")
-                Slider(value: $store.baseFontSize, in: SettingsStore.fontRange, step: 1)
+                Slider(value: $store.baseFontSize, in: SettingsStore.fontRange, step: 1) {
+                    Text("Base font size:")
+                }
+                .accessibilityValue("\(Int(store.baseFontSize)) points")
                 Text("\(Int(store.baseFontSize)) pt").monospacedDigit()
+                    .accessibilityHidden(true)
             }
 
             Divider().padding(.vertical, 4)

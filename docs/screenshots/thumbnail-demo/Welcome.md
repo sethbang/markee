@@ -33,4 +33,4 @@ you see your first rendered page.
 
 Press space on a Markdown file in Finder for a quick rendered look, toggle
 the outline with ⌘⌥\\ to navigate long documents, and export a standalone
-HTML copy with ⌘E when you need to share one.
+HTML copy with ⌥⇧⌘E when you need to share one.

@@ -237,25 +237,94 @@ final class Updater {
         let alert = NSAlert()
         alert.messageText = "A new version of Markee is available"
         var info = "Markee \(release.tagName) is available — you have \(Self.currentVersionString)."
-        if !release.notes.isEmpty {
-            let notes = release.notes.count > 500
-                ? String(release.notes.prefix(500)) + "…"
-                : release.notes
-            info += "\n\n" + notes
-        }
+        let notes = Self.plainReleaseNotes(release.notes, limit: 500)
+        if !notes.isEmpty { info += "\n\n" + notes }
         alert.informativeText = info
         alert.addButton(withTitle: "Update Now")
         alert.addButton(withTitle: "Remind Me Later")
         alert.addButton(withTitle: "Skip This Version")
+        alert.addButton(withTitle: "Release Notes…")
 
-        switch alert.runModal() {
-        case .alertFirstButtonReturn:
-            Task { await installUpdate(release) }
-        case .alertThirdButtonReturn:
-            UserDefaults.standard.set(release.tagName, forKey: Self.skippedVersionKey)
-        default:
-            break  // Remind Me Later — nothing persisted; the next check re-offers.
+        let releaseNotes = NSApplication.ModalResponse(
+            rawValue: NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1)
+        // Release Notes… opens the page and asks again, so reading the notes
+        // doesn't cost the user the Update Now choice.
+        while true {
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                Task { await installUpdate(release) }
+            case .alertThirdButtonReturn:
+                UserDefaults.standard.set(release.tagName, forKey: Self.skippedVersionKey)
+            case releaseNotes:
+                NSWorkspace.shared.open(release.pageURL)
+                continue
+            default:
+                break  // Remind Me Later — nothing persisted; the next check re-offers.
+            }
+            return
         }
+    }
+
+    /// Release notes as NSAlert plain text: Markdown syntax stripped (headings,
+    /// bullets → •, emphasis, code, links → their text), blank runs collapsed,
+    /// cut on a line boundary (or a word, for an over-long first line) with "…".
+    nonisolated static func plainReleaseNotes(_ markdown: String, limit: Int) -> String {
+        // CHANGELOG items are hard-wrapped: join continuation lines first, so
+        // emphasis or a link split across the wrap still parses.
+        var logical: [String] = []
+        for raw in markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            let trimmed = raw.trimmingCharacters(in: .whitespaces)
+            let startsBlock = trimmed.isEmpty
+                || raw.range(of: #"^\s*(#{1,6}\s|[-*+]\s|\d+[.)]\s)"#, options: .regularExpression) != nil
+            if !startsBlock, let last = logical.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
+                logical[logical.count - 1] = last + " " + trimmed
+            } else {
+                logical.append(raw)
+            }
+        }
+        var lines: [String] = []
+        for raw in logical {
+            let line = plainLine(raw)
+            if line.isEmpty, lines.last?.isEmpty ?? true { continue }
+            lines.append(line)
+        }
+        while lines.last?.isEmpty == true { lines.removeLast() }
+
+        var kept: [String] = []
+        var length = 0
+        for line in lines {
+            let added = (kept.isEmpty ? 0 : 1) + line.count
+            if length + added <= limit {
+                kept.append(line)
+                length += added
+                continue
+            }
+            if kept.isEmpty {
+                let head = line.prefix(max(limit - 1, 0))
+                let cut = head.lastIndex(of: " ").map { head[..<$0] } ?? head
+                return cut.trimmingCharacters(in: .whitespaces) + "…"
+            }
+            while kept.last?.isEmpty == true { kept.removeLast() }
+            return (kept + ["…"]).joined(separator: "\n")
+        }
+        return kept.joined(separator: "\n")
+    }
+
+    private nonisolated static func plainLine(_ raw: String) -> String {
+        var line = raw.trimmingCharacters(in: .whitespaces)
+        let indent = String(raw.prefix { $0 == " " || $0 == "\t" })
+        var prefix = ""
+        if let heading = line.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+            line = String(line[heading.upperBound...])
+                .replacingOccurrences(of: #"\s+#+$"#, with: "", options: .regularExpression)
+        } else if let bullet = line.range(of: #"^[-*+]\s+"#, options: .regularExpression) {
+            prefix = indent + "• "
+            line = String(line[bullet.upperBound...])
+        }
+        let inline = (try? AttributedString(
+            markdown: line,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))).map { String($0.characters) }
+        return prefix + (inline ?? line)
     }
 
     func presentUpdatePostponed() {
