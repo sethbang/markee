@@ -302,8 +302,8 @@ public func mimeType(for ext: String) -> String {
     case "woff2": return "font/woff2"
     case "ttf": return "font/ttf"
     case "otf": return "font/otf"
-    case "md", "markdown": return "text/markdown; charset=utf-8"
     case "txt": return "text/plain; charset=utf-8"
+    case _ where MarkdownFile.isMarkdownExtension(ext): return "text/markdown; charset=utf-8"
     default: return UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
     }
 }

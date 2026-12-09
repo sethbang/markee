@@ -94,8 +94,12 @@ no form can submit and no `<base>` can redirect its links, wherever it is
 opened. Local images are inlined as `data:` URLs; to read them, `markee-doc://`
 sends `Access-Control-Allow-Origin` only for files whose resolved (post-symlink)
 type is an image, so a document can't pull Markdown, text or other workspace
-files into an HTML file you share. Anything that can't be inlined stays a
-relative link.
+files into an HTML file you share. An image over 10 MB, or one that would take
+the export's inlined images past 50 MB in total (counted in document order), is
+not inlined; it and anything else that can't be inlined stays a relative link.
+A CSP can't stop navigation, so the export also drops any
+`<meta http-equiv="refresh">` from the document: opening the file never
+redirects to another page.
 
 ## Reporting a vulnerability
 

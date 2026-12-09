@@ -168,7 +168,7 @@ test("app.js scrolls through util.scrollBehavior so reduced motion is honoured p
     const js = read("app.js");
     assert.doesNotMatch(js, /behavior:\s*["'`]smooth["'`]/);
     assert.match(js, /const scrollBehavior = \(\) => window\.markeeUtil\.scrollBehavior\(/);
-    const calls = [...js.matchAll(/\.(?:scrollIntoView|scrollTo)\(\{[^}]*\}/g)].map((m) => m[0]);
+    const calls = [...js.matchAll(/(?:\.(?:scrollIntoView|scrollTo)\(|\.scrollIntoView\.call\([^,]+,\s*)\{[^}]*\}/g)].map((m) => m[0]);
     assert.ok(calls.length >= 2, `found ${calls.length} options-object scroll calls`);
     for (const call of calls) assert.match(call, /behavior: scrollBehavior\(\)/, call);
 });

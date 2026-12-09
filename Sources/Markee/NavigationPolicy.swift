@@ -47,9 +47,9 @@ enum NavigationPolicy {
         if isTemplate(url) { return isLinkActivated ? .cancel : .allow }
         guard isLinkActivated else { return .cancel }
         if scheme == DocSchemeHandler.scheme {
-            // .md clicks are intercepted in JS (in-window nav); one that slips
-            // through must not load raw Markdown into the main frame.
-            if ["md", "markdown"].contains(url.pathExtension.lowercased()) { return .cancel }
+            // Markdown clicks are intercepted in JS (in-window nav); one that
+            // slips through must not load raw Markdown into the main frame.
+            if MarkdownFile.hasMarkdownExtension(url) { return .cancel }
             return .openWorkspaceFile(path: url.path)
         }
         if externalSchemes.contains(scheme) { return .openExternally(url) }

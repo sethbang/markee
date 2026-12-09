@@ -707,9 +707,13 @@ final class PreviewControllerIntegrationTests: XCTestCase {
             (() => {
                 let hit = null;
                 const w = document.querySelector('.markee-quickedit');
-                w.scrollIntoView = () => { hit = 'wrapper'; };
-                document.getElementById('sub').scrollIntoView = () => { hit = 'heading'; };
-                window.markee.scrollToHeading('sub');
+                const h = document.getElementById('sub');
+                const orig = Element.prototype.scrollIntoView;
+                Element.prototype.scrollIntoView = function () {
+                    hit = this === w ? 'wrapper' : this === h ? 'heading' : 'other';
+                };
+                try { window.markee.scrollToHeading('sub'); }
+                finally { Element.prototype.scrollIntoView = orig; }
                 return hit;
             })()
             """) as? String

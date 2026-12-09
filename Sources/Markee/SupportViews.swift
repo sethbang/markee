@@ -24,7 +24,8 @@ struct SupportDrawer: View {
 
             HStack(spacing: 8) {
                 Button("Support Markee") { support.openCheckout() }
-                Button("Enter Key…") { support.presentLicenseEntry() }
+                Button(support.isRedeeming ? "Activating…" : "Enter Key…") { support.presentLicenseEntry() }
+                    .disabled(support.isRedeeming)
             }
             .font(.system(size: 12))
 
@@ -76,7 +77,10 @@ struct SupportCommands: Commands {
                 Button("❤️ You're a Supporter") {}.disabled(true)
             } else if controller.nudgesActive {
                 Button("Support Markee…") { controller.openCheckout() }
-                Button("Enter License Key…") { controller.presentLicenseEntry() }
+                Button(controller.isRedeeming ? "Activating License…" : "Enter License Key…") {
+                    controller.presentLicenseEntry()
+                }
+                .disabled(controller.isRedeeming)
             }
         }
     }

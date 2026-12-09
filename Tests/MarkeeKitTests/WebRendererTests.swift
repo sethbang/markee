@@ -195,6 +195,7 @@ final class WebRendererTests: XCTestCase {
 
             <img src="nope.png" onerror="window.pwned='onerror'">
             <script>window.pwned='script'</script>
+            <META HTTP-EQUIV="Refresh" content="30">
             """
         try await renderer.render(source: source, fileName: "x.md", readOnly: false)
         var hasSVG = false
@@ -207,6 +208,10 @@ final class WebRendererTests: XCTestCase {
         let html = try await renderer.webView.callAsyncJavaScript(
             "return await window.markee.exportStandalone();", contentWorld: .page) as? String ?? ""
 
+        // CSP doesn't govern navigation: a document's meta refresh would
+        // still redirect the exported file.
+        XCTAssertNil(html.range(of: "http-equiv=\"refresh\"", options: .caseInsensitive),
+                     "meta refresh survived into the export")
         let afterHead = html.components(separatedBy: "<head>\n").dropFirst().first ?? ""
         let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\""
         XCTAssertTrue(afterHead.hasPrefix(csp), "CSP meta must be the first thing in <head>")
@@ -305,6 +310,48 @@ final class WebRendererTests: XCTestCase {
         XCTAssertEqual(q["w"] as? Int, 2, "relative image blocked in export: \(images)")
     }
 
+    /// Inlining is capped per image and in total (in document order); an
+    /// image past either cap stays relative, which the export CSP allows.
+    func test_exportInliningIsCappedPerImageAndInTotal() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("export-cap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8DwnwEJMCIAAD8gBP1g0Q8VAAAAAElFTkSuQmCC")!
+        try png.write(to: dir.appendingPathComponent("a.png"))
+        try png.write(to: dir.appendingPathComponent("b.png"))
+        try (png + Data(count: 2000)).write(to: dir.appendingPathComponent("big.png"))
+        let renderer = WebRenderer(docRoot: dir, webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        try await renderer.render(source: "# I\n\n![a](a.png) ![big](big.png) ![b](b.png)\n",
+                                  fileName: "i.md", readOnly: true)
+        func srcs(_ limits: String) async throws -> [String: String] {
+            let json = try await renderer.webView.callAsyncJavaScript("""
+                const html = await window.markee.exportStandalone(\(limits));
+                const doc = new DOMParser().parseFromString(html, 'text/html');
+                return JSON.stringify(Object.fromEntries(Array.from(doc.querySelectorAll('img[alt]'),
+                    (i) => [i.alt, i.getAttribute('src').slice(0, 11)])));
+                """, contentWorld: .page) as? String ?? "{}"
+            return try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: String] ?? [:]
+        }
+        let all = try await srcs("")
+        XCTAssertEqual(all, ["a": "data:image/", "b": "data:image/", "big": "data:image/"])
+        let totalCapped = try await srcs("{image: \(png.count + 1000), total: \(png.count + 10)}")
+        XCTAssertEqual(totalCapped, ["a": "data:image/", "b": "b.png", "big": "big.png"])
+        // Only the per-image cap can refuse big.png here.
+        let imageCapped = try await srcs("{image: \(png.count + 1000), total: \(10 * png.count + 10000)}")
+        XCTAssertEqual(imageCapped, ["a": "data:image/", "b": "data:image/", "big": "big.png"])
+        // A skipped image spends none of the budget: b.png after it still fits.
+        let skipFree = try await srcs("{image: \(png.count + 1000), total: \(2 * png.count + 10)}")
+        XCTAssertEqual(skipFree, ["a": "data:image/", "b": "data:image/", "big": "big.png"])
+    }
+
     /// A theme change while no diagram is on screen must still reach the next
     /// diagram drawn.
     func test_mermaidPicksUpThemeChangedWhileNoDiagramShown() async throws {
@@ -400,6 +447,132 @@ final class WebRendererTests: XCTestCase {
         XCTAssertTrue(probe.contains("\"gebi\":\"function\""), probe)
         XCTAssertTrue(probe.contains("\"forged\":0"), probe)
         XCTAssertTrue(probe.contains("\"again\":true"), probe)
+    }
+
+    /// A raw `<form>`'s controls shadow its members (`<input name="remove">`
+    /// makes `form.remove` the input), so nothing that can reach a document
+    /// element may call or read through it: render, outline, export, plain
+    /// text, find, link/task clicks, the context menu and fragment scrolls.
+    func test_formControlsCannotBreakPageFeatures() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        let poison = """
+            # Heading
+
+            - [ ] task
+
+            <form class="markee-chrome"><input name="remove"></form>
+            <form class="markee-html-block"><input name="replaceWith"><input name="childNodes"></form>
+            <form data-mermaid-source="x"><input name="removeAttribute"></form>
+            <form id="toast"><input name="removeAttribute"></form>
+            <form id="dup"><input name="id"></form>
+            <form id="frm"><input name="closest"><input name="scrollIntoView"></form>
+            <form id="txt"><input name="closest"><input name="matches"><input name="getAttribute"><input name="querySelectorAll">findme</form>
+
+            <svg id="svgx" width="40" height="20"><a href="other.md"><text id="svgt" x="0" y="15">svgfind</text></a></svg>
+
+            <math id="mathx"><mi>x</mi><mo>=</mo><mn>1</mn></math> and $y^2$ inline math
+
+            ## Dup
+            """
+        _ = try await renderer.webView.evaluateJavaScript("""
+            window.__errors = [];
+            window.addEventListener('error', (e) => window.__errors.push(String(e.message)));
+            window.__posts = [];
+            const h = window.webkit.messageHandlers.markee, orig = h.postMessage.bind(h);
+            h.postMessage = (m) => { window.__posts.push(m.kind); return orig(m); };
+            true
+            """)
+        let result = try await renderer.webView.callAsyncJavaScript("""
+            const out = {};
+            const step = async (name, fn) => {
+                try { out[name] = await fn(); } catch (e) { out[name] = 'threw: ' + e; }
+            };
+            await step('render', () => window.markee.render({source: src, fileName: 'f.md', readOnly: false}));
+            await step('outline', () => Array.from(document.querySelectorAll('#content h1, #content h2')).map((h) => h.id).join(','));
+            await step('export', async () => {
+                const body = (await window.markee.exportStandalone()).split('<body>')[1] || '';
+                return body.includes('<h1') && !body.includes('markee-chrome') && !body.includes('markee-html-block') &&
+                    !body.includes('data-mermaid-source');
+            });
+            await step('text', () => window.markee.renderedText().includes('task'));
+            await step('find', () => { window.markee.find('findme'); return true; });
+            await step('scroll', () => { window.markee.scrollToHeading('frm'); return true; });
+            const txt = document.getElementById('txt');
+            await step('click', () => { txt.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); return true; });
+            await step('context', () => { txt.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true})); return true; });
+            const svgt = document.getElementById('svgt'), mathx = document.getElementById('mathx');
+            await step('svgClick', () => { svgt.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); return true; });
+            await step('svgContext', () => { svgt.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true})); return true; });
+            await step('mathContext', () => { mathx.dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true})); return true; });
+            await step('svgFind', () => { window.markee.find('svgfind'); return true; });
+            await step('export2', async () => (await window.markee.exportStandalone()).includes('svgfind'));
+            await step('text2', () => window.markee.renderedText().includes('inline math'));
+            await step('task', () => {
+                window.__posts.length = 0;
+                document.querySelector('#content li.task-list-item input[type=checkbox]').click();
+                return window.__posts.join(',');
+            });
+            out.errors = window.__errors.join(' | ');
+            return JSON.stringify(out);
+            """, arguments: ["src": poison], contentWorld: .page) as? String ?? ""
+        let obj = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any] ?? [:]
+        XCTAssertEqual(obj["render"] as? Bool, true, result)
+        XCTAssertEqual(obj["outline"] as? String, "heading,dup-1", result)
+        XCTAssertEqual(obj["export"] as? Bool, true, result)
+        XCTAssertEqual(obj["text"] as? Bool, true, result)
+        XCTAssertEqual(obj["find"] as? Bool, true, result)
+        XCTAssertEqual(obj["scroll"] as? Bool, true, result)
+        XCTAssertEqual(obj["click"] as? Bool, true, result)
+        XCTAssertEqual(obj["context"] as? Bool, true, result)
+        for key in ["svgClick", "svgContext", "mathContext", "svgFind", "export2", "text2"] {
+            XCTAssertEqual(obj[key] as? Bool, true, "\(key): \(result)")
+        }
+        XCTAssertTrue((obj["task"] as? String ?? "").contains("taskToggle"), result)
+        XCTAssertEqual(obj["errors"] as? String, "", result)
+    }
+
+    /// `[Top](#top)` must reach a legacy `<a name="top">` anchor when no
+    /// element has that id; an id still wins, and other named elements don't.
+    func test_fragmentFallsBackToNamedAnchor() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        let source = """
+            # T
+
+            <a name="top"></a> <a name='q"x'></a> <a name="both"></a> <span id="both"></span>
+
+            <form name="frm"><input name="scrollIntoView"></form>
+
+            text
+            """
+        try await renderer.render(source: source, fileName: "n.md", readOnly: false)
+        let result = try await renderer.webView.callAsyncJavaScript("""
+            const hits = [];
+            const orig = Element.prototype.scrollIntoView;
+            Element.prototype.scrollIntoView = function () {
+                hits.push(this.tagName + ':' + (this.getAttribute('name') || this.id));
+            };
+            try {
+                for (const f of ['top', 'q"x', 'both', 'frm', 'missing']) window.markee.scrollToHeading(f);
+            } finally { Element.prototype.scrollIntoView = orig; }
+            return hits.join(',');
+            """, contentWorld: .page) as? String ?? ""
+        XCTAssertEqual(result, "A:top,A:q\"x,SPAN:both", "only <a name> is a fragment target, as in HTML")
     }
 
     /// Every stamp render-core emits must survive `dropForgedStamps`, or Quick

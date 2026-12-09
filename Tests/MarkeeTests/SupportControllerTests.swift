@@ -268,6 +268,52 @@ final class SupportControllerTests: XCTestCase {
         advance(days: 14)
         XCTAssertTrue(c.consumeSupportDocTrigger())
     }
+
+    // MARK: - Redemption in flight
+
+    func test_secondRedeemWhileOneIsInFlightMakesNoSecondActivation() async {
+        let c = makeController()
+        var calls = 0
+        var pending: [CheckedContinuation<Void, Never>] = []
+        var presented: [ActivationResult] = []
+        c.activateLicense = { _ in
+            calls += 1
+            let n = calls
+            await withCheckedContinuation { pending.append($0) }
+            return .activated(activationID: "act-\(n)")
+        }
+        c.presentRedemption = { presented.append($0) }
+
+        let first = Task { await c.redeem(key: "KEY") }
+        for _ in 0..<1000 where pending.isEmpty { await Task.yield() }
+        XCTAssertEqual(pending.count, 1, "the first redeem never reached Polar")
+        guard !pending.isEmpty else { await first.value; return }
+        let second = Task { await c.redeem(key: "KEY") }
+        for _ in 0..<20 { await Task.yield() }
+
+        XCTAssertEqual(calls, 1)
+        XCTAssertTrue(c.isRedeeming)
+        pending.forEach { $0.resume() }
+        pending.removeAll()
+        await first.value
+        await second.value
+
+        XCTAssertFalse(c.isRedeeming)
+        XCTAssertEqual(presented, [.activated(activationID: "act-1")])
+        XCTAssertEqual(defaults.string(forKey: "support.activationId"), "act-1")
+    }
+
+    func test_redeemAfterAFailureCallsPolarAgain() async {
+        let c = makeController()
+        var calls = 0
+        c.activateLicense = { _ in calls += 1; return .failure(message: "offline") }
+        c.presentRedemption = { _ in }
+
+        await c.redeem(key: "KEY")
+        await c.redeem(key: "KEY")
+
+        XCTAssertEqual(calls, 2)
+    }
 }
 
 final class SupportConfigTests: XCTestCase {

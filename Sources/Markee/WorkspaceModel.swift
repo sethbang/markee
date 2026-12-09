@@ -75,8 +75,7 @@ final class WorkspaceModel: ObservableObject {
     }
 
     nonisolated static func isMarkdown(_ url: URL) -> Bool {
-        let ext = url.pathExtension.lowercased()
-        return ext == "md" || ext == "markdown"
+        MarkdownFile.hasMarkdownExtension(url)
     }
 
     /// `<base href>` for a document: `markee-doc://doc/<docDir-relative-to-root>/`.

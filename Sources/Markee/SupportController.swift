@@ -92,10 +92,18 @@ final class SupportController: ObservableObject {
     // drawer is open doesn't open it again.
     @Published private(set) var pendingCelebration: SupportMilestone?
     @Published private(set) var shownCelebration: SupportMilestone?
+    // Every /activate that succeeds takes a device slot, and only the last
+    // activation ID is kept, so a second redeem in flight would strand one.
+    @Published private(set) var isRedeeming = false
     private var usageObservation: AnyCancellable?
     // The support doc opening on top of a just-shown drawer would bury it and
     // still spend the day's milestone, so a doc launch holds them off.
     private var celebrationsHeldThisLaunch = false
+    /// Tests only: the Polar `/activate` call and the result alert.
+    var activateLicense: (String) async -> ActivationResult = {
+        await SupportController.redeem(key: $0, organizationID: SupportConfig.polarOrganizationID)
+    }
+    var presentRedemption: (ActivationResult) -> Void = SupportController.presentRedemptionAlert
     private var previewingCelebration = false
 
     private let defaults: UserDefaults
@@ -337,6 +345,7 @@ extension SupportController {
     }
 
     func presentLicenseEntry() {
+        guard !isRedeeming else { return }
         let alert = NSAlert()
         alert.messageText = "Enter License Key"
         alert.informativeText = "Paste the license key from your Polar purchase email."
@@ -348,14 +357,24 @@ extension SupportController {
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let key = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
+        guard !key.isEmpty, !isRedeeming else { return }
         Task { await redeem(key: key) }
     }
 
     func redeem(key: String) async {
-        switch await Self.redeem(key: key, organizationID: SupportConfig.polarOrganizationID) {
-        case .activated(let activationID):
+        guard !isRedeeming else { return }
+        isRedeeming = true
+        let result = await activateLicense(key)
+        isRedeeming = false
+        if case .activated(let activationID) = result {
             markSupporter(key: key, activationID: activationID)
+        }
+        presentRedemption(result)
+    }
+
+    static func presentRedemptionAlert(_ result: ActivationResult) {
+        switch result {
+        case .activated:
             let alert = NSAlert()
             alert.messageText = "Thank you ❤️"
             alert.informativeText = "You're a Markee supporter. The nudges are gone for good."
