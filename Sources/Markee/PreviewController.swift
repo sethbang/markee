@@ -40,7 +40,12 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     }
 
     @Published var outline: [OutlineEntry] = []
-    @Published var errorBanner: String? = nil
+    @Published var errorBanner: String? = nil {
+        didSet {
+            guard let errorBanner, errorBanner != oldValue else { return }
+            announce(errorBanner)
+        }
+    }
     @Published var showOutline: Bool = false
     @Published var currentHeadingID: String? = nil
     @Published var showFindBar: Bool = false
@@ -55,7 +60,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     private var statsHideWork: DispatchWorkItem?
     @Published var showSearchPalette: Bool = false
     @Published var searchQuery: String = "" { didSet { scheduleSearch() } }
-    @Published var searchResults: [WorkspaceSearch.Result] = []
+    @Published var searchResults: [WorkspaceSearch.Result] = [] { didSet { searchSelection = 0 } }
+    @Published private(set) var searchSelection: Int = 0
     private var searchWork: DispatchWorkItem?
     private let searchQueue = DispatchQueue(label: "com.markee.search", qos: .userInitiated)
 
@@ -142,6 +148,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
             (.openInEditor, { $0.openInEditor(atLine: $0.currentHeadingLine()) }),
             (.quickEdit, { $0.performQuickEditCommand() }),
             (.findInPreview, { $0.showFindBar = true }),
+            (.useSelectionForFind, { $0.useSelectionForFind() }),
             (.findNext, { $0.findNextOrReveal(backwards: false) }),
             (.findPrevious, { $0.findNextOrReveal(backwards: true) }),
             (.zoomIn, { $0.changeZoom { nextZoom(from: $0, direction: .in) } }),
@@ -250,6 +257,15 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         searchQueue.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
+    func moveSearchSelection(by delta: Int) {
+        searchSelection = WorkspaceSearch.movedSelection(searchSelection, by: delta, count: searchResults.count)
+    }
+
+    func chooseSelectedSearchResult() {
+        guard searchResults.indices.contains(searchSelection) else { return }
+        chooseSearchResult(searchResults[searchSelection])
+    }
+
     func chooseSearchResult(_ result: WorkspaceSearch.Result) {
         guard confirmDiscardQuickEdit() else { return }
         showSearchPalette = false
@@ -352,6 +368,10 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     private func callJS(_ function: String, _ args: Any...,
                         completion: (@MainActor @Sendable (Any?, Error?) -> Void)? = nil) {
         onJSCall?(function, args)
+        if let jsResult {
+            completion?(jsResult(function), nil)
+            return
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: args, options: [.fragmentsAllowed]),
               let list = String(data: data, encoding: .utf8) else { return }
         let argList = String(list.dropFirst().dropLast())   // strip the array brackets
@@ -490,6 +510,38 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     /// context menu can call it directly.
     func revealInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+    }
+
+    /// The banner appears without taking focus, so VoiceOver would never
+    /// read it on its own.
+    private func announce(_ text: String) {
+        if let onAnnounce { onAnnounce(text); return }
+        guard let window = webView.window ?? NSApp.mainWindow else { return }
+        NSAccessibility.post(element: window, notification: .announcementRequested,
+                             userInfo: [.announcement: text,
+                                        .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    /// ⌘E — Use Selection for Find: seed the find bar (and the shared find
+    /// pasteboard, so other apps' ⌘G sees it too) from the page's selection.
+    func useSelectionForFind() {
+        callJS("selectedText") { [weak self] result, _ in
+            self?.seedFind(fromSelection: result as? String ?? "")
+        }
+    }
+
+    func seedFind(fromSelection selection: String) {
+        let text = selection.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        findPasteboard.clearContents()
+        findPasteboard.setString(text, forType: .string)
+        // A mounted FindBar searches on its own query change; a fresh one
+        // doesn't (onChange never fires for the initial value), nor does an
+        // unchanged query (a re-render may have cleared its highlights).
+        let barSearches = showFindBar && findQuery != text
+        findQuery = text
+        showFindBar = true
+        if !barSearches { runFind(backwards: false) }
     }
 
     func findNext() { runFind(backwards: false) }
@@ -900,6 +952,12 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     var quickEditMenuEnabled: Bool { canQuickEdit || quickEdit.open }
     /// Tests only: observes every `callJS`.
     var onJSCall: ((String, [Any]) -> Void)?
+    /// Tests only: answers `callJS` in place of the page.
+    var jsResult: ((String) -> Any?)?
+    /// Tests only: replaces the VoiceOver announcement.
+    var onAnnounce: ((String) -> Void)?
+    /// The system find pasteboard ⌘E writes; a private one in tests.
+    var findPasteboard = NSPasteboard(name: .find)
     /// Tests only: the write primitive behind `writeBack`.
     var writeFile: (Data, URL) throws -> Void = writePreservingMetadata
     private(set) var lastContextBlock: QuickEditContextBlock?

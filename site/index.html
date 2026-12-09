@@ -8,10 +8,15 @@
 
   <meta property="og:title" content="Markee — Live Markdown Preview for macOS">
   <meta property="og:description" content="Editor-agnostic. Watches your file and re-renders the moment you save.">
+  <meta property="og:type" content="website">
   <meta property="og:image" content="https://markee.sbang.dev/img/window-dark.png">
-  <meta property="og:url" content="https://markee.sbang.dev">
+  <meta property="og:image:width" content="1188">
+  <meta property="og:image:height" content="1428">
+  <meta property="og:image:alt" content="Markee window showing a rendered Markdown file with an outline sidebar, a KaTeX equation, highlighted code and a Mermaid diagram.">
+  <meta property="og:url" content="https://markee.sbang.dev/">
   <meta name="twitter:card" content="summary_large_image">
 
+  <link rel="canonical" href="https://markee.sbang.dev/">
   <link rel="icon" type="image/svg+xml" href="img/app-icon.svg">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -58,7 +63,7 @@
         <picture>
           <source media="(prefers-color-scheme: dark)" srcset="img/window-dark.png">
           <source media="(prefers-color-scheme: light)" srcset="img/window-light.png">
-          <img src="img/window-light.png" alt="Markee window showing a Markdown file with outline sidebar, KaTeX equation, syntax-highlighted code, and a Mermaid diagram." width="1188" height="1428">
+          <img src="img/window-light.png" alt="Markee window showing a Markdown file with outline sidebar, KaTeX equation, syntax-highlighted code, and a Mermaid diagram." width="1188" height="1428" fetchpriority="high">
         </picture>
       </div>
     </div>
@@ -119,7 +124,7 @@
           <picture>
             <source media="(prefers-color-scheme: dark)" srcset="img/preview-dark.png" width="1170" height="746">
             <source media="(prefers-color-scheme: light)" srcset="img/preview-light.png" width="1164" height="742">
-            <img src="img/preview-light.png" alt="A macOS Quick Look window showing a Markdown file rendered by Markee — headings, text, and code — instead of raw source." width="1164" height="742">
+            <img src="img/preview-light.png" alt="A macOS Quick Look window showing a Markdown file rendered by Markee — headings, text, and code — instead of raw source." width="1164" height="742" loading="lazy" decoding="async">
           </picture>
         </figure>
         <div class="feature-copy">
@@ -133,7 +138,7 @@
           <picture>
             <source media="(prefers-color-scheme: dark)" srcset="img/thumbnails-dark.png" width="1078" height="697">
             <source media="(prefers-color-scheme: light)" srcset="img/thumbnails-light.png" width="1080" height="701">
-            <img src="img/thumbnails-light.png" alt="A Finder window in icon view showing several Markdown files, each with a per-file thumbnail of its rendered content." width="1080" height="701">
+            <img src="img/thumbnails-light.png" alt="A Finder window in icon view showing several Markdown files, each with a per-file thumbnail of its rendered content." width="1080" height="701" loading="lazy" decoding="async">
           </picture>
         </figure>
         <div class="feature-copy">
@@ -143,7 +148,7 @@
             <picture>
               <source media="(prefers-color-scheme: dark)" srcset="img/icon-dark.png" width="456" height="173">
               <source media="(prefers-color-scheme: light)" srcset="img/icon-light.png" width="466" height="172">
-              <img src="img/icon-light.png" alt="The Markee Markdown document icon shown at small size — a white page carrying the Markee M mark." width="466" height="172">
+              <img src="img/icon-light.png" alt="The Markee Markdown document icon shown at small size — a white page carrying the Markee M mark." width="466" height="172" loading="lazy" decoding="async">
             </picture>
             <figcaption>The document icon — legible down to 16&nbsp;px.</figcaption>
           </figure>
@@ -155,7 +160,7 @@
           <picture>
             <source media="(prefers-color-scheme: dark)" srcset="img/feature-math-dark.png" width="1000" height="753">
             <source media="(prefers-color-scheme: light)" srcset="img/feature-math-light.png" width="1000" height="800">
-            <img src="img/feature-math-light.png" alt="Zoomed view of Markee showing a KaTeX display equation next to a Mermaid diagram." width="1000" height="800">
+            <img src="img/feature-math-light.png" alt="Zoomed view of Markee showing a KaTeX display equation next to a Mermaid diagram." width="1000" height="800" loading="lazy" decoding="async">
           </picture>
         </figure>
         <div class="feature-copy">
@@ -169,7 +174,7 @@
           <picture>
             <source media="(prefers-color-scheme: dark)" srcset="img/feature-outline-dark.png" width="1000" height="367">
             <source media="(prefers-color-scheme: light)" srcset="img/feature-outline-light.png" width="993" height="347">
-            <img src="img/feature-outline-light.png" alt="Zoomed view of Markee's outline sidebar with one heading row highlighted in accent orange." width="993" height="347">
+            <img src="img/feature-outline-light.png" alt="Zoomed view of Markee's outline sidebar with one heading row highlighted in accent orange." width="993" height="347" loading="lazy" decoding="async">
           </picture>
         </figure>
         <div class="feature-copy">
@@ -206,7 +211,7 @@
             </svg>
           </div>
           <h3>Your editor, or a quick fix in place</h3>
-          <p>Press <kbd>⌥⌘E</kbd> or right-click an outline row to jump your editor to that line. Auto-detects seven editors. For a typo, select it and press <kbd>⌘↩</kbd> to edit the block right in the preview.</p>
+          <p>Press <kbd>⌥⌘E</kbd> or right-click an outline row to jump your editor to that line. Auto-detects six editors. For a typo, select it and press <kbd>⌘↩</kbd> to edit the block right in the preview.</p>
         </div>
 
         <div class="extra-card">

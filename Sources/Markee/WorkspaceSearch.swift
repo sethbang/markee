@@ -38,6 +38,13 @@ enum WorkspaceSearch {
         }.prefix(limit))
     }
 
+    /// The palette's highlighted row after an arrow key: clamped to the
+    /// results (no wrap), and 0 when there are none.
+    static func movedSelection(_ index: Int, by delta: Int, count: Int) -> Int {
+        guard count > 0 else { return 0 }
+        return min(max(min(index, count - 1) + delta, 0), count - 1)
+    }
+
     /// At most this many files are read per query (the first N in path order);
     /// beyond that a workspace is too large for read-everything search.
     static let maxFilesRead = 2000

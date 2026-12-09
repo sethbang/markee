@@ -75,7 +75,7 @@ struct MarkeeApp: App {
                 Button("Export Standalone HTML…") {
                     NotificationCenter.default.post(name: .exportHTML, object: nil)
                 }
-                .keyboardShortcut("E", modifiers: [.command])
+                .keyboardShortcut("E", modifiers: [.command, .option, .shift])
                 Button("Export PDF…") {
                     NotificationCenter.default.post(name: .exportPDF, object: nil)
                 }
@@ -114,6 +114,10 @@ struct MarkeeApp: App {
                     NotificationCenter.default.post(name: .findInPreview, object: nil)
                 }
                 .keyboardShortcut("F", modifiers: [.command])
+                Button("Use Selection for Find") {
+                    NotificationCenter.default.post(name: .useSelectionForFind, object: nil)
+                }
+                .keyboardShortcut("e", modifiers: [.command])
                 Button("Find Next") {
                     NotificationCenter.default.post(name: .findNext, object: nil)
                 }
@@ -170,6 +174,7 @@ extension Notification.Name {
     static let openInEditor = Notification.Name("MarkeeOpenInEditor")
     static let quickEdit = Notification.Name("MarkeeQuickEdit")
     static let findInPreview = Notification.Name("MarkeeFindInPreview")
+    static let useSelectionForFind = Notification.Name("MarkeeUseSelectionForFind")
     static let printPreview = Notification.Name("MarkeePrintPreview")
     static let zoomIn = Notification.Name("MarkeeZoomIn")
     static let zoomOut = Notification.Name("MarkeeZoomOut")

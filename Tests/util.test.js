@@ -9,7 +9,7 @@ const {
     slugify, pickActiveHeading,
     codeLanguageFromClass, wordCount, readingMinutes,
     headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle,
-    maskCurrencyDollars
+    maskCurrencyDollars, scrollBehavior
 } = require(path.join(__dirname, "..", "Resources", "web", "util.js"));
 
 test("slugify — basic kebabification", () => {
@@ -189,4 +189,11 @@ test("maskCurrencyDollars — $$ display math is left alone", () => {
     const M = "";
     assert.equal(maskCurrencyDollars("$$5 + 5$$", M), "$$5 + 5$$");
     assert.equal(maskCurrencyDollars("$$\n1 + 2\n$$", M), "$$\n1 + 2\n$$");
+});
+
+test("scrollBehavior — smooth unless reduced motion is requested", () => {
+    const mm = (reduce) => (q) => ({ matches: reduce && q === "(prefers-reduced-motion: reduce)" });
+    assert.equal(scrollBehavior(mm(false)), "smooth");
+    assert.equal(scrollBehavior(mm(true)), "auto");
+    assert.equal(scrollBehavior(undefined), "smooth");
 });

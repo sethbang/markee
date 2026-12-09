@@ -27,20 +27,31 @@ Content-Security-Policy:
   with a content-blocking rule list, since it renders files with no user action.
 
 The native bridge (`webkit.messageHandlers.markee`) only accepts messages from
-the template's own main frame. Its messages are `ready`, `outline`,
-`scrollSection`, `docStats`, `findResult` and `error` (UI state), `copyText`
-(writes the clipboard; used by code-block copy buttons and heading links),
-`taskToggle` (rewrites one `[ ]`/`[x]` checkbox in the open file) and
-`navigate` (opens another Markdown file inside the workspace). Because document
-script can't run, a document can only trigger these through Markee's own UI —
-i.e. by you clicking a checkbox, copy button or link.
+the template's own main frame. Its messages are:
+
+- UI state: `ready`, `outline`, `scrollSection`, `docStats`, `findResult`,
+  `error`, plus Quick Edit's `editState` (an edit is open/dirty/focused),
+  `contextBlock` (what the right-clicked block is, for the context menu) and
+  `discardRequest` (Esc on a dirty edit; Markee asks before discarding).
+- `copyText` writes the clipboard (code-block copy buttons, heading links).
+- `navigate` opens another Markdown file inside the workspace.
+- `taskToggle` rewrites one `[ ]`/`[x]` checkbox line in the open file.
+- `blockEdit` (Quick Edit's save) replaces one block's line range in the
+  open file.
+
+Because document script can't run, a document can only trigger these through
+Markee's own UI: you clicking a checkbox, copy button or link, or opening Quick
+Edit (⌘↩ or the context menu) and saving.
 
 The main frame never leaves `template.html`: every document change is an
 in-place re-render, and the navigation policy cancels any other main-frame
-load. Clicked links are handed off — `http`/`https`/`mailto` to your browser,
-non-Markdown workspace files (images, PDFs, plain text) to their default app,
-anything else (scripts, `.command`, app bundles) revealed in Finder rather than
-opened. Other schemes are blocked.
+load. Clicked links are handed off: `http`/`https`/`mailto` go to your
+browser, and a non-Markdown workspace file opens in its default app only if it
+is an image, PDF, audio/video or plain text and not SVG (it can carry script
+when a browser handles it), an executable or script, source code, a playlist
+(it can reference remote URLs) or CSV/TSV (spreadsheet formula injection).
+Everything else, including files of unknown type, `.command` files and app
+bundles, is revealed in Finder rather than opened. Other schemes are blocked.
 
 The serving boundary is the **workspace root**, inferred from the file you
 open: the enclosing git repository if there is one, otherwise the nearest parent
@@ -56,9 +67,35 @@ reference any file under that root via `markee-doc://doc/...`; nothing outside
 it is served (path traversal, percent-encoded `..` and symlink escapes are
 blocked).
 
-The remaining write path is the task checkbox: clicking one rewrites that
-single line of the open file, after re-reading it and confirming the line is
-still a task item.
+There are two write paths, and both go through one writer
+(`PreviewController.writeBack`):
+
+- **Task toggle**: clicking a checkbox rewrites that single line, only if the
+  re-read file still has a task item on that line that matches the line Markee
+  last rendered apart from the `[ ]`/`[x]` mark.
+- **Quick Edit**: saving replaces the block's line range (stamped by the
+  renderer from markdown-it's source map, not forgeable from raw HTML), only if
+  the re-read file's lines still equal what the editor opened with.
+
+Either way a concurrent change on disk is never overwritten: a mismatch refuses
+the write. Both refuse a file containing a lone `\r` line break, and
+`writeBack` re-checks before every write that the file is writable (and its
+folder, unless a hard-linked file is rewritten in place). Writes keep the file's encoding, BOM, line endings, symlink target,
+extended attributes and hard links. Quick Look has no write path: its checkboxes
+are disabled and it has no Quick Edit.
+
+## Exported HTML
+
+*Export HTML* writes a standalone file with its own `<meta>` CSP:
+`default-src 'none'`, `img-src data: file: https: http:`,
+`style-src 'unsafe-inline'`, `font-src data:`, `media-src data: file: https:`,
+`form-action 'none'` and `base-uri 'none'`. So no script runs in an export,
+no form can submit and no `<base>` can redirect its links, wherever it is
+opened. Local images are inlined as `data:` URLs; to read them, `markee-doc://`
+sends `Access-Control-Allow-Origin` only for files whose resolved (post-symlink)
+type is an image, so a document can't pull Markdown, text or other workspace
+files into an HTML file you share. Anything that can't be inlined stays a
+relative link.
 
 ## Reporting a vulnerability
 

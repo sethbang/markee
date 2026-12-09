@@ -137,7 +137,7 @@ private struct OutlineSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Picker("", selection: $controller.sidebarMode) {
+            Picker("Sidebar", selection: $controller.sidebarMode) {
                 Text("Outline").tag(PreviewController.SidebarMode.outline)
                 Text("Files").tag(PreviewController.SidebarMode.files)
             }
@@ -226,7 +226,8 @@ private struct FileTreeView: View {
         .onAppear(perform: revealCurrentFile)
         .onChange(of: controller.fileURL) { _ in revealCurrentFile() }
         .onChange(of: workspace.root) { _ in revealCurrentFile() }
-        .overlay(alignment: .bottom) {
+        // An inset, not an overlay: the last row must scroll clear of the bar.
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             Button {
                 NotificationCenter.default.post(name: .openFolder, object: nil)
             } label: {
@@ -299,9 +300,19 @@ private struct FileTreeRow: View, Equatable {
         }
         .buttonStyle(.plain)
         .background(isCurrent ? Color.primary.opacity(0.06) : Color.clear)
+        .help(node.name)
+        .accessibilityValue(FileTreeAccessibility.value(isDirectory: node.isDirectory, isExpanded: isExpanded) ?? "")
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .contextMenu {
             FileTreeMenu(folder: node.isDirectory ? node.url : nil, canBeRoot: canBeRoot, controller: controller)
         }
+    }
+}
+
+enum FileTreeAccessibility {
+    /// Folder rows say whether they're open; the chevron alone is visual only.
+    static func value(isDirectory: Bool, isExpanded: Bool) -> String? {
+        isDirectory ? (isExpanded ? "expanded" : "collapsed") : nil
     }
 }
 
@@ -469,16 +480,19 @@ private struct FindBar: View {
             }
             .buttonStyle(.plain)
             .help("Previous match")
+            .accessibilityLabel("Previous match")
             Button { controller.findNext() } label: {
                 Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
             }
             .buttonStyle(.plain)
             .help("Next match")
+            .accessibilityLabel("Next match")
             Button { controller.closeFind() } label: {
                 Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
             }
             .buttonStyle(.plain)
             .help("Close find bar")
+            .accessibilityLabel("Close find bar")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -502,12 +516,15 @@ private struct ErrorBanner: View {
                 .foregroundStyle(.yellow)
             Text(message)
                 .font(.system(size: 12))
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             Spacer()
             Button(action: onDismiss) {
                 Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
             }
             .buttonStyle(.plain)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -553,6 +570,7 @@ private struct WordCountPill: View {
 private struct SearchPalette: View {
     @ObservedObject var controller: PreviewController
     @FocusState private var focused: Bool
+    @State private var arrowMonitor: Any?
 
     var body: some View {
         VStack {
@@ -563,33 +581,25 @@ private struct SearchPalette: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 15))
                         .focused($focused)
-                        .onSubmit {
-                            if let first = controller.searchResults.first {
-                                controller.chooseSearchResult(first)
-                            }
-                        }
+                        .onSubmit { controller.chooseSelectedSearchResult() }
                 }
                 .padding(12)
                 if !controller.searchResults.isEmpty {
                     Divider()
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(controller.searchResults) { r in
-                                Button { controller.chooseSearchResult(r) } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(r.name).font(.system(size: 13, weight: .medium))
-                                        Text(r.snippet).font(.system(size: 11))
-                                            .foregroundStyle(.secondary).lineLimit(1)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 12).padding(.vertical, 7)
-                                    .contentShape(Rectangle())
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(controller.searchResults.enumerated()), id: \.element.id) { index, r in
+                                    resultRow(r, selected: index == controller.searchSelection)
                                 }
-                                .buttonStyle(.plain)
                             }
                         }
+                        .frame(maxHeight: 280)
+                        .onChange(of: controller.searchSelection) { index in
+                            guard controller.searchResults.indices.contains(index) else { return }
+                            proxy.scrollTo(controller.searchResults[index].id)
+                        }
                     }
-                    .frame(maxHeight: 280)
                 }
             }
             .frame(width: 460)
@@ -605,6 +615,64 @@ private struct SearchPalette: View {
                 .onTapGesture { controller.showSearchPalette = false }
         )
         .onExitCommand { controller.showSearchPalette = false }
-        .onAppear { DispatchQueue.main.async { focused = true } }
+        .onAppear {
+            DispatchQueue.main.async { focused = true }
+            installArrowMonitor()
+        }
+        .onDisappear {
+            if let arrowMonitor { NSEvent.removeMonitor(arrowMonitor) }
+            arrowMonitor = nil
+        }
+    }
+
+    private func resultRow(_ r: WorkspaceSearch.Result, selected: Bool) -> some View {
+        Button { controller.chooseSearchResult(r) } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(r.name).font(.system(size: 13, weight: .medium))
+                Text(r.snippet).font(.system(size: 11))
+                    .foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12).padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(selected ? Color.accentColor.opacity(0.18) : Color.clear)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .id(r.id)
+    }
+
+    /// Up/Down step through the results while the query field keeps focus.
+    /// A local monitor: onKeyPress needs macOS 14, and the monitor sees the
+    /// keys before the TextField's field editor does.
+    private func installArrowMonitor() {
+        guard arrowMonitor == nil else { return }
+        let window = controller.webView.window
+        arrowMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak controller, weak window] event in
+            guard let controller, let window, event.window === window else { return event }
+            let composing = (window.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+            guard let step = SearchPaletteKeys.step(keyCode: event.keyCode, modifiers: event.modifierFlags,
+                                                    composing: composing,
+                                                    resultCount: controller.searchResults.count)
+            else { return event }
+            controller.moveSearchSelection(by: step)
+            return nil
+        }
+    }
+}
+
+/// Which palette keystrokes step the result selection (and are swallowed).
+enum SearchPaletteKeys {
+    static func step(keyCode: UInt16, modifiers: NSEvent.ModifierFlags,
+                     composing: Bool, resultCount: Int) -> Int? {
+        // Mid-composition (IME) the arrows pick candidates; with no results
+        // they keep the field's native caret moves.
+        guard resultCount > 0, !composing,
+              modifiers.isDisjoint(with: [.command, .option, .control, .shift]) else { return nil }
+        switch keyCode {
+        case 125: return 1
+        case 126: return -1
+        default: return nil
+        }
     }
 }

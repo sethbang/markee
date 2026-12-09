@@ -47,8 +47,8 @@ in Editor**, and your editor opens at that line.
   to jump to that heading's source line in your editor.
 - **Quick Edit** (⌘↩): select text and fix it in place: the block turns into its Markdown, ⌘↩ saves. For anything bigger, Open in Editor.
 - Outline sidebar with live active-heading highlight (⌘⌥\\ to toggle).
-- Export Standalone HTML with inlined CSS + images (⌘E).
-- ⌘F find in preview, ⌘P print or save as PDF.
+- Export Standalone HTML with inlined CSS + images (⌥⇧⌘E).
+- ⌘F find in preview (⌘E finds the selection), ⌘P print or save as PDF.
 - **In-window navigation** — click `.md` links to move between files with
   Back/Forward (⌘[ / ⌘]), a sidebar file tree, `[[wiki-links]]`, and a
   workspace-wide search palette (⇧⌘O).
@@ -116,12 +116,12 @@ it explicitly.
 | ⌘, | Preferences |
 | ⌘⌥\\ | Toggle outline sidebar |
 | ⌘[ / ⌘] | Back / forward |
-| ⇧⌘O | Search workspace |
+| ⇧⌘O | Search workspace (↑/↓ pick a result, ↩ opens it) |
 | ⌘R | Reload from disk |
 | ⌘+ / ⌘= | Zoom in |
 | ⌘- | Zoom out |
 | ⌘0 | Actual size |
-| ⌘E | Export Standalone HTML |
+| ⌥⇧⌘E | Export Standalone HTML |
 | ⇧⌘E | Export PDF |
 | ⌥⌘E | Open in Editor at current heading |
 | ⌘↩ | Quick Edit the selected block (⌘↩ again saves, Esc cancels) |
@@ -130,6 +130,7 @@ it explicitly.
 | ⇧⌥⌘C | Copy as rendered plain text |
 | ⇧⌘R | Reveal in Finder |
 | ⌘F | Find in preview |
+| ⌘E | Use selection for find |
 | ⌘G / ⇧⌘G | Find next / previous |
 | ⌘P | Print / save as PDF |
 | ⌥⌘P | Float window on top |
@@ -169,8 +170,10 @@ just reset        # wipe local state + relaunch a fresh, un-licensed install
 ```
 
 Swift tests need full Xcode (XCTest isn't in the Command Line Tools): if
-`swift test` reports `no such module 'XCTest'`, run it with
-`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+`swift test` reports `no such module 'XCTest'`, `xcode-select -p` points at the
+Command Line Tools. Run `sudo xcode-select -s` with your Xcode once, or prefix
+the command with
+`DEVELOPER_DIR="$(ls -d /Applications/Xcode*.app | head -1)/Contents/Developer"`.
 
 ### Project layout
 
@@ -234,7 +237,8 @@ For security reports, see [SECURITY.md](SECURITY.md).
 ## License
 
 [MIT](LICENSE). Markee bundles a handful of third-party JS/CSS libraries
-under their own permissive licenses — see
+under their own open-source licenses (MIT, ISC and BSD-3-Clause, plus MPL-2.0
+for DOMPurify inside Mermaid and the SIL OFL 1.1 for the KaTeX fonts) — see
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for the full texts.
 
 **Using Markee at work?** Markee is free for everyone, companies included. If

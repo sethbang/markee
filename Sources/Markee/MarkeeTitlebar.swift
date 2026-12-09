@@ -76,7 +76,7 @@ struct MarkeeTitlebar: View {
                             .frame(width: chevronWidth, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).disabled(!canGoBack).help("Back")
+                    .buttonStyle(.plain).disabled(!canGoBack).help("Back").accessibilityLabel("Back")
                     Button(action: onForward) {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 13, weight: .regular))
@@ -84,7 +84,7 @@ struct MarkeeTitlebar: View {
                             .frame(width: chevronWidth, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).disabled(!canGoForward).help("Forward")
+                    .buttonStyle(.plain).disabled(!canGoForward).help("Forward").accessibilityLabel("Forward")
                 }
                 Spacer()
                 // Support affordance lives inside the reserved right gutter so
