@@ -45,8 +45,12 @@ struct PreviewView: View {
 private struct PreviewContent: View {
     @StateObject private var controller: PreviewController
     @ObservedObject private var support = SupportController.shared
+    /// The document's URL as SwiftUI reports it now; it changes on a rename
+    /// or move, while the @StateObject controller keeps its first one.
+    private let fileURL: URL
 
     init(fileURL: URL) {
+        self.fileURL = fileURL
         _controller = StateObject(wrappedValue: PreviewController(fileURL: fileURL))
     }
 
@@ -116,6 +120,7 @@ private struct PreviewContent: View {
         }
         .focusedSceneValue(\.pinState, controller.pinState)
         .focusedSceneValue(\.canQuickEdit, controller.quickEditMenuEnabled)
+        .onChange(of: fileURL) { controller.documentMoved(to: $0) }
     }
 
     private func configureWindow(_ window: NSWindow) {

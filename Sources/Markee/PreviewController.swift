@@ -90,6 +90,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     init(fileURL: URL, webRoot: URL? = nil, appBundleURL: URL = Bundle.main.bundleURL,
          suddenTermination: SuddenTerminationGuard = SuddenTerminationGuard()) {
         self.fileURL = fileURL
+        self.documentURL = fileURL.standardizedFileURL
         self.suddenTermination = suddenTermination
         self.bundleHandler = webRoot.map(BundleSchemeHandler.init(webRoot:)) ?? BundleSchemeHandler()
         self.workspace = WorkspaceModel(documentURL: fileURL)
@@ -315,12 +316,16 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
 
     private func startWatching() {
         watcher?.cancel()
+        // A replaced watcher's callbacks can already be queued on main.
+        watchGeneration += 1
+        let generation = watchGeneration
         let name = fileURL.lastPathComponent
         watcher = FileWatcher(url: fileURL, onMissing: { [weak self] in
+            guard let self, self.watchGeneration == generation else { return }
             // Cleared by the next successful load if the file comes back.
-            self?.errorBanner = "\(name) was moved or deleted. Markee will reload it if it reappears."
+            self.errorBanner = Self.missingBanner(name)
         }, onChange: { [weak self] in
-            guard let self else { return }
+            guard let self, self.watchGeneration == generation else { return }
             let ownWrite = self.consumeSelfWrite()
             if self.quickEdit.open {
                 if !ownWrite { self.noticeDiskChangeDuringEdit() }
@@ -329,6 +334,12 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
             if !ownWrite { UsageTracker.shared.recordRerender() }
             self.loadFromDisk(reason: "fs-change")
         })
+    }
+
+    private var watchGeneration = 0
+
+    private static func missingBanner(_ name: String) -> String {
+        "\(name) was moved or deleted. Markee will reload it if it reappears."
     }
 
     /// Bytes Markee itself last wrote (task toggle, Quick Edit save): the
@@ -386,6 +397,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
             pendingRender = source
             return
         }
+        adoptRootIfOutside()
         var payload: [String: Any] = [
             "source": source,
             "fileName": fileURL.lastPathComponent,
@@ -406,6 +418,19 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
                 self?.errorBanner = "Render error: \(err.localizedDescription)"
             }
         }
+    }
+
+    /// The root must contain the shown file: its `<base href>`, wiki-links and
+    /// the `markee-doc` sandbox are relative to it. A file outside it (moved
+    /// out of the workspace, or reached by Back/Forward after such a move)
+    /// re-infers the root as a freshly opened window would. Only a render
+    /// does this, so a page held by an open Quick Edit keeps the root its
+    /// links were built against until the edit closes.
+    private func adoptRootIfOutside() {
+        guard !WorkspaceModel.contains(fileURL, root: workspace.root) else { return }
+        workspace.setRoot(WorkspaceModel.inferRoot(for: fileURL))
+        docHandler.setDocRoot(workspace.root)
+        indexPopulated = false
     }
 
     // MARK: - Commands
@@ -955,6 +980,80 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         render(source: source)
         objectWillChange.send()               // refresh history-button enablement
         return .navigated
+    }
+
+    // MARK: - Following a renamed document
+
+    /// The window's NSDocument file as SwiftUI last reported it. `fileURL` is
+    /// what the window shows; the two differ after in-window navigation.
+    private(set) var documentURL: URL
+    /// Tests only: 0 decides at once.
+    var renameFollowDelay: TimeInterval = 0.3
+    /// Tests only: the file-system queries behind the follow decision.
+    var renameFileSystem = RenameFollow.FileSystem.live
+    private var pendingRenameFollow: (from: URL, work: DispatchWorkItem)?
+
+    /// SwiftUI reported the document at a new URL (a rename or move). The
+    /// window follows only if it was showing that document; the decision waits
+    /// a moment so an atomic save's old path can reappear first.
+    func documentMoved(to newURL: URL) {
+        let moved = newURL.standardizedFileURL
+        let previous = documentURL
+        documentURL = moved
+        if RenameFollow.samePath(moved, previous) { return }
+        let pending = pendingRenameFollow
+        pending?.work.cancel()
+        pendingRenameFollow = nil
+        let from: URL
+        if RenameFollow.samePath(fileURL, previous) {
+            from = previous
+        } else if let pending, RenameFollow.samePath(fileURL, pending.from) {
+            from = pending.from
+        } else {
+            return
+        }
+        let decide = { [weak self] in
+            guard let self else { return }
+            self.pendingRenameFollow = nil
+            guard RenameFollow.samePath(self.fileURL, from), RenameFollow.samePath(self.documentURL, moved),
+                  RenameFollow.shouldFollow(from: from, to: moved, fs: self.renameFileSystem) else { return }
+            self.retarget(from: from, to: moved)
+        }
+        guard renameFollowDelay > 0 else { decide(); return }
+        let work = DispatchWorkItem(block: decide)
+        pendingRenameFollow = (from, work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + renameFollowDelay, execute: work)
+    }
+
+    /// Show the same document at its new path. Never `navigate`: no discard
+    /// prompt, history push, scroll reset or "documents previewed" count, and
+    /// an open Quick Edit stays open (its save then writes to the new path).
+    private func retarget(from old: URL, to moved: URL) {
+        let oldName = fileURL.lastPathComponent
+        let url = respelledThroughRoot(moved)
+        history = history.replacing(old, with: url)
+        fileURL = url
+        lastSelfWrite = nil
+        webView.window?.representedURL = url
+        startWatching()
+        if errorBanner == Self.missingBanner(oldName) { errorBanner = nil }
+        refreshCanQuickEdit()
+        objectWillChange.send()
+        // Same bytes, so not a re-render watched; with an edit open the page
+        // keeps the edit and nothing re-renders.
+        if !quickEdit.open { loadFromDisk(reason: "renamed") }
+    }
+
+    /// A file still under the workspace root is re-spelled through the root
+    /// (docBase and the tree compare raw paths). One moved out of it keeps
+    /// its URL; the next render re-infers the root (`adoptRootIfOutside`).
+    private func respelledThroughRoot(_ moved: URL) -> URL {
+        let rootPath = workspace.root.resolvingSymlinksInPath().standardizedFileURL.path
+        let filePath = RenameFollow.pathKey(moved)
+        let prefix = rootPath == "/" ? "/" : rootPath + "/"
+        guard filePath.hasPrefix(prefix) else { return moved }
+        workspace.rebuild()
+        return workspace.root.appendingPathComponent(String(filePath.dropFirst(prefix.count))).standardizedFileURL
     }
 
     var canGoBack: Bool { history.canGoBack }

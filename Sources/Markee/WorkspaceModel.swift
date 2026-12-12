@@ -88,9 +88,16 @@ final class WorkspaceModel: ObservableObject {
             let rel = String(dir.dropFirst(rootPath.count + 1))
             return "\(scheme)://doc/\(encodePath(rel))/"
         }
-        // Document outside root: unreachable via inference or Open Folder (which
-        // rejects folders not containing the document); bare base as a fallback.
+        // Document outside root: unreachable, since every render first re-infers
+        // a root that doesn't `contains` the file; bare base as a fallback.
         return "\(scheme)://doc/"
+    }
+
+    /// Whether `file` lies under `root`, spelled as `docBase` compares them.
+    nonisolated static func contains(_ file: URL, root: URL) -> Bool {
+        let dir = file.deletingLastPathComponent().standardizedFileURL.path
+        let rootPath = root.standardizedFileURL.path
+        return dir == rootPath || dir.hasPrefix(rootPath == "/" ? "/" : rootPath + "/")
     }
 
     /// Percent-encode each component of a root-relative path for a
