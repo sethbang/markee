@@ -341,6 +341,52 @@ two Quick Look extensions under `Contents/PlugIns/`.
 - **`Resources/Support Markee.md` must contain no task checkboxes.** It's opened from the read-only app bundle; a `- [ ]`/`- [x]` would invite a task-toggle write-back that fails against the signed bundle. Keep the support-nudge copy checkbox-free.
 - **Bumping a vendored library means regenerating the manifest in the same diff.** Change the URL/version in `scripts/fetch-vendor.sh`, run `just clean` (or `rm -rf Resources/web/vendor`) so the bumped file is actually re-downloaded rather than skipped (`fetch-vendor.sh` skips any existing non-empty output file), then `scripts/fetch-vendor.sh --write-manifest`, and commit the updated `scripts/vendor.sha256` alongside — otherwise the next fetch fails integrity verification.
 - **Mermaid uses the UMD bundle (`mermaid.min.js`), not the ESM split build.** The ESM entry imports a tree of separate chunk files that doesn't resolve cleanly under our custom URL scheme. **Held on 11.x** (see `fetch-vendor.sh`): 12 bundles EPL-2.0 ELK, doubles the bundle and needs Safari 17.4+. Dependabot only manages GitHub Actions; vendored JS bumps are manual.
+- **Unchanged Mermaid diagrams come from an SVG cache, never a new layout.**
+  `mermaidCache` (app.js) maps effective theme (`mermaidTheme()`, not
+  `mermaidThemeInUse`) + `mermaidEpoch` + source to the drawn markup.
+  `prepareMermaid` swaps cached drawings in during `render()`, after
+  docStats/ids/outline/math and BEFORE the scroll restore, marking them
+  `data-processed` (sources are read at render time into a WeakMap; the
+  document's own attributes are never trusted, and `data-mermaid-source` is
+  only stripped from exports). `runMermaid` passes only unprocessed nodes to `mermaid.run`;
+  a run queued for an older render (`renderGen`) does nothing, and nothing
+  else awaits `mermaidQueue`. `clearMermaidCache` (bumps the epoch, so an
+  in-flight run can't store old-settings output) runs in `applySettings`,
+  on a zoom change and on a theme change, whose redraw still redraws every
+  diagram. Only clean drawings are cached: never Mermaid's error output
+  (`svg[aria-roledescription=error]`, `.error-icon`, inside a `<div>`). The
+  ids a Mermaid SVG cross-references (markers, `url(#…)`, the scoped
+  `<style>`) start with the root `mermaid-<Date.now()>` (sequence diagrams
+  also emit fixed `actorN`/`root-N` ids every drawing shares, cached or
+  not), so each cached copy is re-id'd on insertion (`reIdSvg`,
+  `markee-mermaid-N`), and so is each fresh drawing, from `mermaid.run`'s
+  `postRenderCallback` (`reIdDrawn`) before the next is drawn: Mermaid
+  removes and then draws into whatever element already has its id, so two
+  diagrams drawn in the same millisecond put the second into the first
+  one's `<svg>`. Don't switch on `deterministicIds`: its `mermaid-0`, … are
+  ids a document owns (`## Mermaid 0`), and Mermaid draws into those.
+  The cache is pruned after each run to the current document's keys.
+- **Same-file re-renders anchor the scroll to content, not pixels.** Before
+  replacing `#content`, `captureScrollAnchor` records the innermost stamped
+  block straddling the viewport top by its top edge; with none, the last
+  block ending above the top by its BOTTOM edge (so text inserted into the
+  gap stays visible); with neither (top of the document), no anchor, so
+  scrollY 0 stays 0. Boxless ones are skipped. It records the `data-line`,
+  tag, same-line nesting depth, edge and viewport offset. `mapLineThroughEdit` (util.js, Node-tested, linear) maps that
+  START line through the edit by common prefix/suffix lines (split as
+  markdown-it splits: `\r\n`, `\r`, `\n`); an edit touching it, or no
+  matching block, falls back to the old pixel/ratio restore. The restore is
+  an instant `scrollTo`. A settling window then re-applies the anchor on
+  `#content` resize, image load/error above the anchor (or inside it, for a
+  bottom edge) and Mermaid finishing, for at most 2s; `scrollToAnchor` does
+  nothing once the anchor is boxless or detached. It is cancelled by a new
+  render, `scrollToHeading`, a find jump, Quick Edit opening and user input (wheel, scroll keys,
+  mousedown, touchstart; never `scroll`, which our own `scrollTo` fires),
+  and is never started when `readOnly`. Navigation keeps scroll-to-top /
+  fragment behaviour. WebKit 27 also anchors natively (`overflow-anchor`;
+  15 and 26 don't). The two coexist because `scrollToAnchor` scrolls to a
+  measured position rather than applying a delta, so tests asserting that
+  our re-anchoring stays off must turn the native one off too.
 - **Quick Edit writes go through `BlockEdit`'s re-read-and-compare, and the
   block's lines come from `data-line`/`data-line-end`.** Those are stamped from
   markdown-it token maps (same rule as task lines); never pair the DOM with a

@@ -11,7 +11,7 @@ const {
     slugify, pickActiveHeading,
     codeLanguageFromClass, wordCount, readingMinutes,
     headingLinkMarkdown, findMatchesInSegments, shouldSuppressTaskToggle,
-    scrollBehavior, MARKDOWN_EXTENSIONS, isMarkdownPath
+    scrollBehavior, MARKDOWN_EXTENSIONS, isMarkdownPath, mapLineThroughEdit
 } = require(path.join(__dirname, "..", "Resources", "web", "util.js"));
 
 test("slugify — basic kebabification", () => {
@@ -305,4 +305,59 @@ test("app.js decides in-window navigation with isMarkdownPath, not its own exten
     const app = fs.readFileSync(path.join(__dirname, "..", "Resources", "web", "app.js"), "utf8");
     assert.match(app, /isMarkdownPath\(url\.pathname\)/);
     assert.doesNotMatch(app, /md\|markdown/);
+});
+
+test("mapLineThroughEdit — lines before the edit keep their number", () => {
+    const old = "a\nb\nc\nd\n";
+    assert.equal(mapLineThroughEdit(old, "a\nb\nc\nCHANGED\n", 0), 0);
+    assert.equal(mapLineThroughEdit(old, "a\nb\nc\nCHANGED\n", 2), 2);
+    // Typing inside the paragraph being read: its start line is untouched.
+    assert.equal(mapLineThroughEdit("p1\np1 more\n", "p1\np1 more and more\n", 0), 0);
+});
+
+test("mapLineThroughEdit — lines after the edit shift by the line delta", () => {
+    const old = "a\n\nb\n\nc\n";
+    assert.equal(mapLineThroughEdit(old, "new\n\na\n\nb\n\nc\n", 2), 4);
+    assert.equal(mapLineThroughEdit(old, "a\n\nc\n", 4), 2);
+    assert.equal(mapLineThroughEdit(old, "a\nX\nY\n\nb\n\nc\n", 4), 6);
+});
+
+test("mapLineThroughEdit — an edit touching the line gives null", () => {
+    assert.equal(mapLineThroughEdit("a\nb\nc\n", "a\nB\nc\n", 1), null);
+    assert.equal(mapLineThroughEdit("a\nb\nc\n", "a\nc\n", 1), null);
+});
+
+test("mapLineThroughEdit — identical sources and out-of-range lines", () => {
+    assert.equal(mapLineThroughEdit("a\nb\n", "a\nb\n", 1), 1);
+    assert.equal(mapLineThroughEdit("a\nb\n", "a\nb\n", 7), null);
+    assert.equal(mapLineThroughEdit("a\nb\n", "a\nb\n", -1), null);
+    assert.equal(mapLineThroughEdit("a\nb\n", "a\nb\n", 1.5), null);
+    assert.equal(mapLineThroughEdit("", "", 0), 0);
+    assert.equal(mapLineThroughEdit("a", "", 0), null);
+});
+
+test("mapLineThroughEdit — CRLF and lone CR count as one break, as in markdown-it", () => {
+    assert.equal(mapLineThroughEdit("a\r\nb\r\nc\r\n", "new\r\na\r\nb\r\nc\r\n", 2), 3);
+    assert.equal(mapLineThroughEdit("a\rb\rc", "new\ra\rb\rc", 2), 3);
+    // A changed line ending alone is no edit: both split to the same lines.
+    assert.equal(mapLineThroughEdit("a\nb\nc\n", "a\r\nb\nc\n", 2), 2);
+});
+
+test("mapLineThroughEdit — front matter lines count, like data-line", () => {
+    const old = "---\ntitle: x\n---\n# H\n\npara\n";
+    assert.equal(mapLineThroughEdit(old, "---\ntitle: x\ntags: y\n---\n# H\n\npara\n", 5), 6);
+    assert.equal(mapLineThroughEdit(old, "---\ntitle: x\n---\n# H\n\npara\n\nmore\n", 5), 5);
+});
+
+test("mapLineThroughEdit — linear in the document size", () => {
+    const make = (k) => {
+        const lines = Array.from({ length: 40000 * k }, (_, i) => "line " + i);
+        const old = lines.join("\n");
+        lines[lines.length >> 1] = "edited";
+        return { old, neu: lines.join("\n"), line: lines.length - 5 };
+    };
+    assertNearLinear(make, ({ old, neu, line }) => mapLineThroughEdit(old, neu, line),
+        // Splitting allocates per line, so a runner's GC pause can spike one
+        // timing; 12 still tells linear (~4x) from quadratic (16x).
+        { runs: 5, maxRatio: 12 });
 });
