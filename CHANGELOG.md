@@ -158,6 +158,11 @@ All notable changes to Markee are documented here. Format roughly follows
   README's license summary names the MPL-2.0 and OFL components.
 - Development: `just reset-sandbox` refuses, before wiping anything, unless
   `.env.local` points at the Polar sandbox.
+- Tests: file-watcher and Quick Edit tests wait for the watcher instead of
+  sleeping (and fail if it stops firing); task-checkbox lines are checked
+  against one fixture shared by the JavaScript and Swift tests; the
+  `markee-app://`/`markee-doc://` request paths and Quick Look's blocking of
+  remote loads are now tested end to end.
 - Landing site: images and fonts cache as intended, off-screen screenshots
   load lazily, link previews carry proper metadata, the editor count is
   corrected to six, and the site's CSP no longer allows inline styles.

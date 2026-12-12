@@ -24,16 +24,60 @@ final class QuickEditWatcherTests: XCTestCase {
                                         frameURL: URL(string: "markee-app://app/template.html"), body: body)
     }
 
-    /// Long enough for an atomic save's reattach (0.15 s) and any second event.
-    private func settle() async {
-        try? await Task.sleep(for: .milliseconds(900))
+    private func poll(timeout: TimeInterval = 10, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
     }
 
-    private func makeController(_ text: String) async throws -> (PreviewController, URL) {
+    private func drainMainQueue() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    /// Polls (no fixed sleep) until the controller's watcher is settled on the
+    /// file and any change it already handed to the main queue has run.
+    private func waitUntilWatching(_ controller: PreviewController, _ file: URL,
+                                   line: UInt = #line) async {
+        var ready = false
+        for _ in 0..<3 {
+            guard await poll({ controller.watcher?.isSettled(on: file) ?? false }) else { break }
+            await drainMainQueue()
+            if controller.watcher?.isSettled(on: file) ?? false { ready = true; break }
+        }
+        XCTAssertTrue(ready, "watcher never settled on \(file.lastPathComponent)", line: line)
+    }
+
+    /// Runs `action`, waits for the watcher event it causes, then for the
+    /// watcher to settle, and returns every handled event in order (true:
+    /// Markee's own write). Waiting out the whole burst, not a fixed time, is
+    /// what makes the "nothing happened" assertions after it mean something:
+    /// `consumeSelfWrite` matches once, so a second event for one own write
+    /// would read as an outside change.
+    @discardableResult
+    private func watcherEvents(_ controller: PreviewController, line: UInt = #line,
+                               after action: () throws -> Void) async rethrows -> [Bool] {
+        var seen: [Bool] = []
+        controller.onWatcherChange = { own in seen.append(own) }
+        defer { controller.onWatcherChange = nil }
+        try action()
+        let fired = await poll { !seen.isEmpty }
+        XCTAssertTrue(fired, "the watcher never reported the change", line: line)
+        await waitUntilWatching(controller, controller.fileURL, line: line)
+        return seen
+    }
+
+    private func makeController(_ text: String, hardLinkedAs link: String? = nil)
+        async throws -> (PreviewController, URL) {
         let file = tempDir.appendingPathComponent("doc.md")
         try Data(text.utf8).write(to: file)
+        if let link { try FileManager.default.linkItem(at: file, to: tempDir.appendingPathComponent(link)) }
         let controller = PreviewController(fileURL: file)
-        await settle()           // watcher attached, initial events drained
+        await waitUntilWatching(controller, file)
         return (controller, file)
     }
 
@@ -48,31 +92,43 @@ final class QuickEditWatcherTests: XCTestCase {
         }
         let before = rerenders
 
-        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
-        await settle()
+        let toggled = await watcherEvents(controller) {
+            send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        }
+        XCTAssertEqual(toggled, [true])
         XCTAssertEqual(rerenders, before, "task toggle's own write")
         XCTAssertEqual(rendered.last, "- [x] a\n\nb\n", "own write still re-renders")
 
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
-        send(controller, ["kind": "blockEdit", "start": 2, "end": 3, "original": "b", "replacement": "c"])
-        await settle()
+        let saved = await watcherEvents(controller) {
+            send(controller, ["kind": "blockEdit", "start": 2, "end": 3, "original": "b", "replacement": "c"])
+        }
+        XCTAssertEqual(saved, [true])
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [x] a\n\nc\n")
         XCTAssertEqual(rerenders, before, "Quick Edit's own write")
 
-        try Data("outside\n".utf8).write(to: file, options: .atomic)
-        await settle()
+        let outside = try await watcherEvents(controller) {
+            try Data("outside\n".utf8).write(to: file, options: .atomic)
+        }
+        XCTAssertEqual(outside, [false])
         XCTAssertEqual(rerenders, before + 1, "an outside save still counts")
         withExtendedLifetime(controller) {}
     }
 
     func test_rerenderNotCountedWhilePaused() async throws {
         let (controller, file) = try await makeController("a\n")
+        send(controller, ["kind": "ready"])
+        var calls: [String] = []
+        controller.onJSCall = { fn, _ in calls.append(fn) }
         let before = rerenders
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
 
-        try Data("outside\n".utf8).write(to: file, options: .atomic)
-        await settle()
+        let own = try await watcherEvents(controller) {
+            try Data("outside\n".utf8).write(to: file, options: .atomic)
+        }
 
+        XCTAssertEqual(own, [false])
+        XCTAssertEqual(calls, ["noticeQuickEdit"], "seen and noticed, but not rendered")
         XCTAssertEqual(rerenders, before)
         withExtendedLifetime(controller) {}
     }
@@ -90,13 +146,13 @@ final class QuickEditWatcherTests: XCTestCase {
         }
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
         let shifted = "- [ ] new\n- [ ] a\n- [ ] b\n- [ ] c\n"
-        try Data(shifted.utf8).write(to: file, options: .atomic)
-        await settle()
+        try await watcherEvents(controller) {
+            try Data(shifted.utf8).write(to: file, options: .atomic)
+        }
         XCTAssertTrue(calls.contains("noticeQuickEdit"), "the outside change raises the notice")
         calls.removeAll()
 
         send(controller, ["kind": "taskToggle", "line": 1, "checked": true])
-        await settle()
 
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), shifted)
         XCTAssertEqual(calls, ["setTaskChecked"],
@@ -109,8 +165,9 @@ final class QuickEditWatcherTests: XCTestCase {
     func test_taskToggleSurvivesAnUnrelatedOutsideEditDuringEdit() async throws {
         let (controller, file) = try await makeController("- [ ] a\n- [ ] b\n")
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
-        try Data("- [ ] a\n- [ ] b\nappended\n".utf8).write(to: file, options: .atomic)
-        await settle()
+        try await watcherEvents(controller) {
+            try Data("- [ ] a\n- [ ] b\nappended\n".utf8).write(to: file, options: .atomic)
+        }
 
         send(controller, ["kind": "taskToggle", "line": 1, "checked": true])
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n- [x] b\nappended\n")
@@ -126,15 +183,18 @@ final class QuickEditWatcherTests: XCTestCase {
         controller.onJSCall = { fn, _ in calls.append(fn) }
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
 
-        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
-        await settle()
+        let own = await watcherEvents(controller) {
+            send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        }
 
+        XCTAssertEqual(own, [true])
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [x] a\n\nb\n")
         XCTAssertFalse(calls.contains("noticeQuickEdit"), "own write is not a disk change")
         XCTAssertFalse(calls.contains("render"), "a re-render would take the open edit with it")
 
-        try Data("outside\n".utf8).write(to: file, options: .atomic)
-        await settle()
+        try await watcherEvents(controller) {
+            try Data("outside\n".utf8).write(to: file, options: .atomic)
+        }
         XCTAssertTrue(calls.contains("noticeQuickEdit"), "an outside change still raises the notice")
         XCTAssertFalse(calls.contains("render"))
         withExtendedLifetime(controller) {}
@@ -143,9 +203,7 @@ final class QuickEditWatcherTests: XCTestCase {
     /// A hard-linked file is rewritten in place rather than replaced; the
     /// watcher must still read that as Markee's own write.
     func test_ownWritesToHardLinkedFileAreNotOutsideChanges() async throws {
-        let (controller, file) = try await makeController("- [ ] a\n\nb\n")
-        try FileManager.default.linkItem(at: file, to: tempDir.appendingPathComponent("linked.md"))
-        await settle()
+        let (controller, file) = try await makeController("- [ ] a\n\nb\n", hardLinkedAs: "linked.md")
         send(controller, ["kind": "ready"])
         var calls: [String] = []
         var rendered: [String] = []
@@ -157,20 +215,26 @@ final class QuickEditWatcherTests: XCTestCase {
         }
         let before = rerenders
 
-        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
-        await settle()
+        let toggled = await watcherEvents(controller) {
+            send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+        }
+        XCTAssertEqual(toggled, [true])
         XCTAssertEqual(rerenders, before, "task toggle's own write")
         XCTAssertEqual(rendered.last, "- [x] a\n\nb\n", "the in-place write still reaches the watcher")
 
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
         calls.removeAll()
-        send(controller, ["kind": "taskToggle", "line": 0, "checked": false])
-        await settle()
+        let untoggled = await watcherEvents(controller) {
+            send(controller, ["kind": "taskToggle", "line": 0, "checked": false])
+        }
+        XCTAssertEqual(untoggled, [true])
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n\nb\n")
         XCTAssertFalse(calls.contains("noticeQuickEdit"), "own write is not a disk change")
 
-        send(controller, ["kind": "blockEdit", "start": 2, "end": 3, "original": "b", "replacement": "c"])
-        await settle()
+        let saved = await watcherEvents(controller) {
+            send(controller, ["kind": "blockEdit", "start": 2, "end": 3, "original": "b", "replacement": "c"])
+        }
+        XCTAssertEqual(saved, [true])
         XCTAssertEqual(try String(contentsOf: tempDir.appendingPathComponent("linked.md"), encoding: .utf8),
                        "- [ ] a\n\nc\n")
         XCTAssertEqual(rerenders, before, "Quick Edit's own write")
@@ -178,19 +242,21 @@ final class QuickEditWatcherTests: XCTestCase {
     }
 
     func test_shorteningSaveToHardLinkedFileTruncatesWithoutNotice() async throws {
-        let (controller, file) = try await makeController("a\n\na long paragraph that the edit will shrink\n")
+        let (controller, file) = try await makeController("a\n\na long paragraph that the edit will shrink\n",
+                                                          hardLinkedAs: "linked.md")
         let other = tempDir.appendingPathComponent("linked.md")
-        try FileManager.default.linkItem(at: file, to: other)
-        await settle()
         send(controller, ["kind": "ready"])
         var calls: [String] = []
         controller.onJSCall = { fn, _ in calls.append(fn) }
         let before = rerenders
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
 
-        send(controller, ["kind": "blockEdit", "start": 2, "end": 3,
-                          "original": "a long paragraph that the edit will shrink", "replacement": "s"])
-        await settle()
+        let own = await watcherEvents(controller) {
+            send(controller, ["kind": "blockEdit", "start": 2, "end": 3,
+                              "original": "a long paragraph that the edit will shrink", "replacement": "s"])
+        }
+
+        XCTAssertEqual(own, [true])
 
         XCTAssertEqual(try Data(contentsOf: file), Data("a\n\ns\n".utf8))
         XCTAssertEqual(try Data(contentsOf: other), Data("a\n\ns\n".utf8))
@@ -206,12 +272,12 @@ final class QuickEditWatcherTests: XCTestCase {
         controller.onJSCall = { fn, _ in calls.append(fn) }
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
 
-        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
-        await settle()
-        send(controller, ["kind": "taskToggle", "line": 0, "checked": false])
-        await settle()
-        send(controller, ["kind": "taskToggle", "line": 1, "checked": true])
-        await settle()
+        for (line, checked) in [(0, true), (0, false), (1, true)] {
+            let own = await watcherEvents(controller) {
+                send(controller, ["kind": "taskToggle", "line": line, "checked": checked])
+            }
+            XCTAssertEqual(own, [true], "toggle of line \(line) to \(checked)")
+        }
 
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n- [x] b\n\nc\n")
         XCTAssertFalse(calls.contains("noticeQuickEdit"))
@@ -227,9 +293,10 @@ final class QuickEditWatcherTests: XCTestCase {
         controller.onJSCall = { fn, _ in calls.append(fn) }
         send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
 
-        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
-        try Data("outside\n".utf8).write(to: file, options: .atomic)
-        await settle()
+        try await watcherEvents(controller) {
+            send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+            try Data("outside\n".utf8).write(to: file, options: .atomic)
+        }
 
         XCTAssertTrue(calls.contains("noticeQuickEdit"))
         withExtendedLifetime(controller) {}
@@ -256,12 +323,14 @@ final class QuickEditWatcherTests: XCTestCase {
         send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
         let written = try Data(contentsOf: a)
         controller.openFromTree(b)
-        await settle()
+        await waitUntilWatching(controller, b)
         let before = rerenders
 
-        try written.write(to: b, options: .atomic)
-        await settle()
+        let own = try await watcherEvents(controller) {
+            try written.write(to: b, options: .atomic)
+        }
 
+        XCTAssertEqual(own, [false])
         XCTAssertEqual(rerenders, before + 1)
         withExtendedLifetime(controller) {}
     }

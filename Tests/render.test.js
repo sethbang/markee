@@ -84,9 +84,11 @@ test("source-line stamping drops case-variant stamps that bypass markdown-it-att
 });
 
 // ---- source-line stamping (task write-back targets) -------------------------
-// Mirrors Swift's toggleTask guard: the stamped line must be the task's own
-// marker line, or a click rewrites some other line of the file.
-const SWIFT_TASK_RE = /^\s*(?:>\s*)*(?:[-+*]|\d+[.)])\s+\[[ xX]\]/;
+// Tests/fixtures/task-lines.json records each source and the task lines
+// render-core stamps in it; TaskLineFixtureTests (Swift) checks TaskToggle
+// accepts every one, so the stamped line must be the task's own marker line
+// or a click would rewrite some other line of the file.
+const TASK_LINE_CASES = JSON.parse(fs.readFileSync(path.join(__dirname, "fixtures", "task-lines.json"), "utf8"));
 
 function taskLines(source) {
     const md = buildNodeRenderer();
@@ -102,9 +104,18 @@ function taskLines(source) {
 function assertTaskLines(source, expected) {
     const lines = taskLines(source);
     assert.deepEqual(lines, expected);
-    const raw = source.replace(/^﻿/, "").split("\n");
-    for (const n of lines) assert.match(raw[n].replace(/\r$/, ""), SWIFT_TASK_RE, `line ${n}`);
+    assert.ok(TASK_LINE_CASES.some((c) => c.source === source && String(c.lines) === String(expected)),
+        `add ${JSON.stringify(source)} with lines ${JSON.stringify(expected)} to Tests/fixtures/task-lines.json`);
 }
+
+test("task lines: every task-lines.json case matches what render-core stamps", () => {
+    assert.ok(TASK_LINE_CASES.length > 0);
+    for (const c of TASK_LINE_CASES) {
+        const source = c.file ? fs.readFileSync(path.join(ROOT, c.file), "utf8") : c.source;
+        assert.ok(c.lines.length > 0, c.name);
+        assert.deepEqual(taskLines(source), c.lines, c.name);
+    }
+});
 
 test("task lines: plain list, prose, numeric and paren ordered lists", () => {
     assertTaskLines("- [ ] a\n\ntext\n\n* [x] b\n1. [ ] c\n\n2) [ ] d\n", [0, 4, 5, 7]);

@@ -1,0 +1,118 @@
+[
+  {
+    "name": "plain, numeric and paren ordered lists",
+    "source": "- [ ] a\n\ntext\n\n* [x] b\n1. [ ] c\n\n2) [ ] d\n",
+    "lines": [
+      0,
+      4,
+      5,
+      7
+    ]
+  },
+  {
+    "name": "blockquoted tasks",
+    "source": "> - [ ] quoted\n> - [x] two\n\n- [ ] a\n",
+    "lines": [
+      0,
+      1,
+      3
+    ]
+  },
+  {
+    "name": "fences, indented code and HTML blocks hold no tasks",
+    "source": "- item\n  ```\n  - [ ] in fence\n  ```\n\n````\n```\n- [ ] in longer fence\n````\n\n    - [ ] indented code\n\n<div>\n- [ ] in html block\n</div>\n\n- [ ] real",
+    "lines": [
+      16
+    ]
+  },
+  {
+    "name": "front matter (LF)",
+    "source": "---\ntitle: x\n---\n- [ ] a\n",
+    "lines": [
+      3
+    ]
+  },
+  {
+    "name": "front matter (CRLF)",
+    "source": "---\r\ntags:\r\n  - [ ] not a task\r\n---\r\n- [ ] a\r\n",
+    "lines": [
+      4
+    ]
+  },
+  {
+    "name": "front matter (... closer)",
+    "source": "---\ntitle: x\n...\n\n- [ ] a\n",
+    "lines": [
+      4
+    ]
+  },
+  {
+    "name": "front matter after a BOM",
+    "source": "﻿---\na: 1\n---\n- [ ] a\n",
+    "lines": [
+      3
+    ]
+  },
+  {
+    "name": "nested tasks",
+    "source": "- [ ] parent\n  - [x] child\n    - [ ] grandchild\n",
+    "lines": [
+      0,
+      1,
+      2
+    ]
+  },
+  {
+    "name": "thematic break, not front matter",
+    "source": "---\n\n- [ ] a\n\n---\n",
+    "lines": [
+      2
+    ]
+  },
+  {
+    "name": "whitespace after the marker",
+    "source": "-   [ ] three spaces\n1.  [x] two spaces\n10) [ ] long ordinal\n+ [X] capital mark\n",
+    "lines": [
+      0,
+      1,
+      2,
+      3
+    ]
+  },
+  {
+    "name": "tabs",
+    "source": "-\t[ ] tab after bullet\n- [ ] parent\n\t- [ ] tab-indented child\n",
+    "lines": [
+      0,
+      1,
+      2
+    ]
+  },
+  {
+    "name": "quote spacing and nesting",
+    "source": ">- [ ] tight quote\n\n  > - [ ] indented quote\n\n> > + [ ] double quote\n> >   1) [x] nested ordinal\n",
+    "lines": [
+      0,
+      2,
+      4,
+      5
+    ]
+  },
+  {
+    "name": "CRLF list",
+    "source": "- [ ] a\r\n  - [x] b\r\n",
+    "lines": [
+      0,
+      1
+    ]
+  },
+  {
+    "name": "fixtures/sample.md",
+    "file": "fixtures/sample.md",
+    "lines": [
+      26,
+      27,
+      28
+    ]
+  }
+]
