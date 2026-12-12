@@ -1,0 +1,5 @@
+# GitHub-hosted images actionlint doesn't list yet. `xcode-27` is macOS 27
+# (actions/runner-images labels it by Xcode, not by macOS version).
+self-hosted-runner:
+  labels:
+    - xcode-27

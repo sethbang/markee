@@ -566,7 +566,10 @@ run nothing but system tools and `scripts/` (no `brew`, no `just`) while the
 signing keychain is unlocked. Both pin Xcode via `DEVELOPER_DIR`
 (`Xcode_16.4`), matched by `ci.yml`'s macos-15 leg and `RELEASE_XCODE` in
 the config test: bump them together,
-to a path the runner image's README lists. Every job has `timeout-minutes`,
+to a path the runner image's README lists. The macos-26 and macOS 27 legs
+use their image's default Xcode; GitHub labels macOS 27 `xcode-27`, and a
+runner label actionlint doesn't know yet goes in `.github/actionlint.yaml`.
+Every job has `timeout-minutes`,
 checkouts set `persist-credentials: false`, and `notarytool` waits at most
 30m. `ci.yml` (push/PR) stays ad-hoc — signing
 secrets must never reach PR builds. Its lint job fails every push on a
