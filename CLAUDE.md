@@ -383,7 +383,10 @@ two Quick Look extensions under `Contents/PlugIns/`.
   render, `scrollToHeading`, a find jump, Quick Edit opening and user input (wheel, scroll keys,
   mousedown, touchstart; never `scroll`, which our own `scrollTo` fires),
   and is never started when `readOnly`. Navigation keeps scroll-to-top /
-  fragment behaviour.
+  fragment behaviour. WebKit 27 also anchors natively (`overflow-anchor`;
+  15 and 26 don't). The two coexist because `scrollToAnchor` scrolls to a
+  measured position rather than applying a delta, so tests asserting that
+  our re-anchoring stays off must turn the native one off too.
 - **Quick Edit writes go through `BlockEdit`'s re-read-and-compare, and the
   block's lines come from `data-line`/`data-line-end`.** Those are stamped from
   markdown-it token maps (same rule as task lines); never pair the DOM with a
