@@ -203,6 +203,27 @@
         return reduce ? "auto" : "smooth";
     }
 
+    /**
+     * Where source line `line` (0-based, front matter included, as `data-line`
+     * counts) of `oldSource` sits in `newSource`, or null when the edit
+     * touched it. Lines split as markdown-it splits them (`\r\n`, `\r`, `\n`).
+     * Lines inside the unchanged prefix keep their number; lines inside the
+     * unchanged suffix move by the change in line count.
+     */
+    function mapLineThroughEdit(oldSource, newSource, line) {
+        const a = String(oldSource == null ? "" : oldSource).split(/\r\n|\r|\n/);
+        const b = String(newSource == null ? "" : newSource).split(/\r\n|\r|\n/);
+        if (!Number.isInteger(line) || line < 0 || line >= a.length) return null;
+        const max = Math.min(a.length, b.length);
+        let prefix = 0;
+        while (prefix < max && a[prefix] === b[prefix]) prefix++;
+        if (line < prefix) return line;
+        let suffix = 0;
+        while (suffix < max - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+        if (line >= a.length - suffix) return line + (b.length - a.length);
+        return null;
+    }
+
     // Must equal Info.plist's Markdown extensions and Swift's
     // `MarkdownFile.extensions`; Tests/util.test.js checks the plist.
     const MARKDOWN_EXTENSIONS = Object.freeze([
@@ -219,6 +240,7 @@
         MARKDOWN_EXTENSIONS, isMarkdownPath,
         slugify, pickActiveHeading, scrollBehavior,
         codeLanguageFromClass, wordCount, readingMinutes,
-        headingLinkMarkdown, findMatchesInSegments, shouldSuppressTaskToggle
+        headingLinkMarkdown, findMatchesInSegments, shouldSuppressTaskToggle,
+        mapLineThroughEdit
     };
 });

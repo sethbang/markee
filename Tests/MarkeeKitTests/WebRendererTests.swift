@@ -183,6 +183,468 @@ final class WebRendererTests: XCTestCase {
         XCTAssertTrue(redrawn, "diagram not redrawn after theme change")
     }
 
+    /// A renderer in an offscreen window (so it lays out, scrolls and runs
+    /// ResizeObserver), light theme, with Mermaid's `run` wrapped from the
+    /// moment it loads (see `instrumentMermaid`).
+    private func mermaidWindowRenderer(docRoot: URL = URL(fileURLWithPath: NSTemporaryDirectory()))
+        async throws -> (WebRenderer, NSWindow) {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/mermaid/mermaid.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: docRoot, webRoot: webRoot)
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 800, height: 600),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = renderer.webView
+        window.orderFrontRegardless()
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        _ = try await renderer.webView.evaluateJavaScript(Self.instrumentMermaid)
+        _ = try await renderer.webView.evaluateJavaScript("window.markee.applySettings({theme: 'light'}); true")
+        return (renderer, window)
+    }
+
+    /// Wraps `mermaid.run` as soon as the bundle loads (app.js's own
+    /// `markee:mermaid-ready` listener runs first, the queued runs after):
+    /// `nodes` counts diagrams handed to it unprocessed, `pending` counts runs
+    /// not yet finished, `hold` (see `holdMermaid`) keeps runs from starting,
+    /// and `pinNow` freezes `Date.now` for a run, as when two diagrams are
+    /// drawn in the same millisecond.
+    private static let instrumentMermaid = """
+        window.__mmd = {nodes: 0, pending: 0, hold: null, pinNow: false};
+        window.addEventListener('markee:mermaid-ready', () => {
+            const m = window.mermaid, orig = m.run.bind(m), mmd = window.__mmd;
+            m.run = (o) => {
+                const els = o && o.nodes ? Array.from(o.nodes) : Array.from(document.querySelectorAll(o.querySelector));
+                mmd.nodes += els.filter((e) => !e.hasAttribute('data-processed')).length;
+                mmd.pending++;
+                const go = () => {
+                    const now = Date.now, pin = mmd.pinNow;
+                    if (pin) Date.now = () => 1700000000000;
+                    return Promise.resolve().then(() => orig(o)).finally(() => { if (pin) Date.now = now; });
+                };
+                return (mmd.hold ? mmd.hold.promise : Promise.resolve()).then(go)
+                    .finally(() => { mmd.pending--; });
+            };
+        });
+        true
+        """
+
+    private static let holdMermaid = """
+        (() => { let release; const promise = new Promise((r) => { release = r; });
+                 window.__mmd.hold = {promise, release}; return true; })()
+        """
+    private static let releaseMermaid = "window.__mmd.hold.release(); window.__mmd.hold = null; true"
+
+    /// Waits until Mermaid has loaded, no run is in flight and every diagram
+    /// is processed, then lets layout (and any re-anchoring) settle. Fails the
+    /// test when that never happens.
+    private func waitForMermaid(_ renderer: WebRenderer) async throws {
+        for _ in 0..<200 {
+            let done = try await renderer.webView.evaluateJavaScript("""
+                typeof window.mermaid === 'object' && typeof window.mermaid.run === 'function' &&
+                !!window.__mmd && window.__mmd.pending === 0 &&
+                Array.from(document.querySelectorAll('#content pre.mermaid')).every((p) => p.hasAttribute('data-processed'))
+                """) as? Bool ?? false
+            if done {
+                try await Task.sleep(for: .milliseconds(600))
+                return
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw NSError(domain: "WebRendererTests", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Mermaid did not settle"])
+    }
+
+    private func renderNow(_ renderer: WebRenderer, _ source: String, probe: String = "null") async throws -> Any? {
+        try await renderer.webView.callAsyncJavaScript("""
+            window.markee.render({source: src, fileName: 'm.md', docBase: 'markee-doc://doc/', readOnly: false});
+            return \(probe);
+            """, arguments: ["src": source], contentWorld: .page)
+    }
+
+    private func jsDouble(_ renderer: WebRenderer, _ script: String) async throws -> Double {
+        try await renderer.webView.evaluateJavaScript(script) as? Double ?? .nan
+    }
+
+    private static let filler = (1...30).map { "Filler paragraph \($0) with enough words to wrap a little in the window." }
+        .joined(separator: "\n\n")
+    private static let target = "Array.from(document.querySelectorAll('#content p')).find((p) => p.textContent.includes('TARGET'))"
+    /// Puts TARGET across the viewport top, `y` px above it, so it is the anchor.
+    private static func targetAcrossTop(_ y: Int) -> String {
+        "(() => { const t = \(target); window.scrollTo(0, window.scrollY + t.getBoundingClientRect().top + \(y)); return window.scrollY; })()"
+    }
+    private static let targetTo100 = """
+        (() => { const t = \(target); window.scrollTo(0, window.scrollY + t.getBoundingClientRect().top - 100);
+                 return t.getBoundingClientRect().top; })()
+        """
+
+    /// A re-render keeps the paragraph being read where it was, even with a
+    /// line added above a diagram, and an unchanged diagram comes from the
+    /// cache, in place before the scroll is restored.
+    func test_rerenderKeepsReaderAnchoredAndReusesUnchangedDiagrams() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n```mermaid\ngraph TD; A-->B; B-->C; C-->D; D-->E\n```\n\n" +
+            Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        _ = try await renderer.webView.evaluateJavaScript("window.__mmd.nodes = 0; true")
+        let before = try await jsDouble(renderer, Self.targetTo100)
+        XCTAssertEqual(before, 100, accuracy: 1)
+
+        let now = try await renderNow(renderer, "Intro line added above.\n\n" + doc,
+                                      probe: "document.querySelectorAll('#content pre.mermaid svg').length") as? Int
+        XCTAssertEqual(now, 1, "unchanged diagram not swapped in from the cache during render()")
+        try await waitForMermaid(renderer)
+        let after = try await renderer.webView.evaluateJavaScript(
+            "JSON.stringify({top: \(Self.target).getBoundingClientRect().top, nodes: window.__mmd.nodes})") as? String ?? "{}"
+        let obj = try JSONSerialization.jsonObject(with: Data(after.utf8)) as? [String: Double] ?? [:]
+        XCTAssertEqual(obj["top"] ?? -1, 100, accuracy: 2, "reader not kept on the paragraph: \(after)")
+        XCTAssertEqual(obj["nodes"], 0, "unchanged diagram laid out again: \(after)")
+    }
+
+    /// Same at a zoomed size: getBoundingClientRect and scrollY must agree on
+    /// units under `html { zoom }`, or the reader drifts by a fraction of
+    /// what was inserted above.
+    func test_rerenderKeepsReaderAnchoredWhenZoomed() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        _ = try await renderer.webView.evaluateJavaScript("window.markee.setZoom(1.5); true")
+        let doc = "# Title\n\n```mermaid\ngraph TD; A-->B; B-->C; C-->D; D-->E\n```\n\n" +
+            Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        let before = try await jsDouble(renderer, Self.targetTo100)
+        XCTAssertEqual(before, 100, accuracy: 1)
+        let added = (1...6).map { "Inserted line \($0) above everything." }.joined(separator: "\n\n")
+        _ = try await renderNow(renderer, added + "\n\n" + doc)
+        try await waitForMermaid(renderer)
+        let top = try await jsDouble(renderer, "\(Self.target).getBoundingClientRect().top")
+        XCTAssertEqual(top, 100, accuracy: 2, "reader not kept on the paragraph at zoom 1.5")
+    }
+
+    private static let svgIdProbe = """
+        (() => {
+            const svgs = Array.from(document.querySelectorAll('#content pre.mermaid svg'));
+            const ids = Array.from(document.querySelectorAll('#content [id]'), (e) => e.id);
+            let refs = 0, badRefs = 0, badStyles = 0;
+            for (const s of svgs) {
+                for (const e of s.querySelectorAll('[marker-end], [marker-start]')) {
+                    for (const a of ['marker-end', 'marker-start']) {
+                        const m = /url\\(#([^)]+)\\)/.exec(e.getAttribute(a) || '');
+                        if (!m) continue;
+                        refs++;
+                        const t = document.getElementById(m[1]);
+                        if (!t || !s.contains(t)) badRefs++;
+                    }
+                }
+                const st = s.querySelector('style');
+                if (!st || !st.textContent.includes('#' + s.id + ' ') || st.textContent.includes('#mermaid-') && !s.id.startsWith('mermaid-')) badStyles++;
+            }
+            return JSON.stringify({svgs: svgs.length, roots: new Set(svgs.map((s) => s.id)).size,
+                                   dupIds: ids.length - new Set(ids).size,
+                                   refs, badRefs, badStyles, nodes: window.__mmd.nodes});
+        })()
+        """
+
+    private func svgIds(_ renderer: WebRenderer) async throws -> (String, [String: Int]) {
+        let probe = try await renderer.webView.evaluateJavaScript(Self.svgIdProbe) as? String ?? "{}"
+        return (probe, try JSONSerialization.jsonObject(with: Data(probe.utf8)) as? [String: Int] ?? [:])
+    }
+
+    /// Identical diagrams, and cached ones next to fresh ones, never share
+    /// ids: Mermaid's markers and scoped <style> address everything by id.
+    func test_cachedDiagramIdsStayUniqueAndResolve() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let same = "```mermaid\ngraph TD; A-->B\n```\n\n"
+        let doc = "# D\n\n" + same + same + "```mermaid\ngraph LR; X-->Y; Y-->Z\n```\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        _ = try await renderer.webView.evaluateJavaScript("window.__mmd.nodes = 0; true")
+        // Two cached copies, the third diagram changed (fresh), one added.
+        _ = try await renderNow(renderer, doc.replacingOccurrences(of: "Y-->Z", with: "Y-->W") + "\n" + same)
+        try await waitForMermaid(renderer)
+        let (probe, obj) = try await svgIds(renderer)
+        XCTAssertEqual(obj["svgs"], 4, probe)
+        XCTAssertEqual(obj["roots"], 4, probe)
+        XCTAssertEqual(obj["dupIds"], 0, probe)
+        XCTAssertGreaterThanOrEqual(obj["refs"] ?? 0, 4, probe)
+        XCTAssertEqual(obj["badRefs"], 0, probe)
+        XCTAssertEqual(obj["badStyles"], 0, probe)
+        XCTAssertEqual(obj["nodes"], 1, "only the changed diagram should be laid out: \(probe)")
+    }
+
+    /// Two diagrams drawn fresh in the same millisecond: with Mermaid's
+    /// default `mermaid-<Date.now()>` ids the second is drawn into the first
+    /// one's <svg>, leaving its own empty.
+    func test_freshDiagramsDrawnInTheSameMillisecondGetDistinctIds() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        _ = try await renderer.webView.evaluateJavaScript("window.__mmd.pinNow = true; true")
+        let same = "```mermaid\ngraph TD; A-->B\n```\n\n"
+        _ = try await renderNow(renderer, "# D\n\n" + same + same)
+        try await waitForMermaid(renderer)
+        let (probe, obj) = try await svgIds(renderer)
+        XCTAssertEqual(obj["nodes"], 2, probe)
+        XCTAssertEqual(obj["svgs"], 2, probe)
+        XCTAssertEqual(obj["roots"], 2, probe)
+        XCTAssertEqual(obj["dupIds"], 0, probe)
+        XCTAssertGreaterThanOrEqual(obj["refs"] ?? 0, 2, probe)
+        XCTAssertEqual(obj["badRefs"], 0, probe)
+        XCTAssertEqual(obj["badStyles"], 0, probe)
+    }
+
+    /// Mermaid removes, and draws into, whatever element already carries the
+    /// id it picks for a diagram: a document's own ids must never be one.
+    func test_documentIdsNeverCollideWithMermaidIds() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "## Mermaid 0\n\n<div id=\"dmermaid-0\">raw</div>\n\n## Mermaid 1\n\n" +
+            "```mermaid\ngraph TD; A-->B\n```\n\n```mermaid\ngraph TD; C-->D\n```\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        let probe = try await renderer.webView.evaluateJavaScript("""
+            JSON.stringify({headings: document.querySelectorAll('#content h2').length,
+                            raw: !!document.querySelector('#content [id="dmermaid-0"]'),
+                            drawn: Array.from(document.querySelectorAll('#content pre.mermaid'),
+                                              (p) => !!p.querySelector(':scope > svg g *')),
+                            stray: document.querySelectorAll('#content h2 svg, #content div:not(.markee-html-block) svg').length})
+            """) as? String ?? ""
+        XCTAssertEqual(probe, #"{"headings":2,"raw":true,"drawn":[true,true],"stray":0}"#)
+    }
+
+    /// A theme or zoom change redraws diagrams that came from the cache; a
+    /// diagram that failed is never cached; export still carries cached
+    /// diagrams.
+    func test_cachedDiagramsRedrawOnThemeChangeAndErrorsAreNotCached() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# D\n\n```mermaid\ngraph TD; A-->B\n```\n\n```mermaid\ngraph TD; A--\n```\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        _ = try await renderer.webView.evaluateJavaScript("window.__mmd.nodes = 0; true")
+        for round in 1...2 {
+            _ = try await renderNow(renderer, doc + "\nround \(round)\n")
+            try await waitForMermaid(renderer)
+            let nodes = try await renderer.webView.evaluateJavaScript("window.__mmd.nodes") as? Int
+            XCTAssertEqual(nodes, round, "the broken diagram must go through mermaid.run every time")
+        }
+        _ = try await renderer.webView.evaluateJavaScript("window.__mmd.nodes = 0; window.markee.setZoom(1.25); true")
+        _ = try await renderNow(renderer, doc + "\nzoomed\n")
+        try await waitForMermaid(renderer)
+        let zoomed = try await renderer.webView.evaluateJavaScript("window.markee.setZoom(1); window.__mmd.nodes") as? Int
+        XCTAssertEqual(zoomed, 2, "a zoom change must lay cached diagrams out again")
+
+        let html = try await renderer.webView.callAsyncJavaScript(
+            "return await window.markee.exportStandalone();", contentWorld: .page) as? String ?? ""
+        let body = html.components(separatedBy: "<body>").last ?? ""
+        XCTAssertTrue(body.contains("aria-roledescription=\"flowchart-v2\""), "cached diagram missing from export")
+        XCTAssertFalse(body.contains("data-mermaid-source"))
+
+        _ = try await renderer.webView.evaluateJavaScript("""
+            document.querySelector('#content pre.mermaid svg').setAttribute('data-stale', '1');
+            window.markee.applySettings({theme: 'dark'}); true
+            """)
+        try await waitForMermaid(renderer)
+        let redrawn = try await renderer.webView.evaluateJavaScript("""
+            (() => { const s = document.querySelector('#content pre.mermaid svg');
+                     return !!s && !s.hasAttribute('data-stale') && !s.querySelector('style').textContent.toLowerCase().includes('#ececff'); })()
+            """) as? Bool
+        XCTAssertEqual(redrawn, true, "cached diagram not redrawn after theme change")
+    }
+
+    /// A changed diagram above the reader is drawn after the scroll restore;
+    /// the view follows it so the paragraph being read stays put.
+    func test_rerenderReanchorsAfterAChangedDiagramIsDrawn() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n```mermaid\ngraph TD; A-->B\n```\n\n" +
+            Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        _ = try await jsDouble(renderer, Self.targetTo100)
+        _ = try await renderer.webView.evaluateJavaScript(Self.holdMermaid)
+        let taller = doc.replacingOccurrences(of: "A-->B", with: "A-->B; B-->C; C-->D; D-->E; E-->F")
+        _ = try await renderNow(renderer, taller)
+        _ = try await renderer.webView.evaluateJavaScript(Self.releaseMermaid)
+        try await waitForMermaid(renderer)
+        let top = try await jsDouble(renderer, "\(Self.target).getBoundingClientRect().top")
+        XCTAssertEqual(top, 100, accuracy: 2, "view not re-anchored once the changed diagram was drawn")
+    }
+
+    /// The reader's own scrolling ends the settling window at once: a late
+    /// diagram must not pull the view back to the old anchor.
+    func test_userScrollCancelsReanchoring() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let filler = (1...40).map { "Filler paragraph \($0) with enough words to wrap a little in the window." }
+        let doc = "# T\n\n```mermaid\ngraph TD; A-->B; B-->C; C-->D; D-->E; E-->F\n```\n\n" +
+            filler.joined(separator: "\n\n") + "\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        let inputs = [
+            "new WheelEvent('wheel', {deltaY: 1})",
+            "new MouseEvent('mousedown')",
+            "new KeyboardEvent('keydown', {key: 'PageDown'})",
+            "new Event('touchstart')"
+        ]
+        for (i, input) in inputs.enumerated() {
+            _ = try await renderer.webView.evaluateJavaScript("window.scrollTo(0, 1200); true")
+            _ = try await renderer.webView.evaluateJavaScript(Self.holdMermaid)
+            // A changed diagram is drawn late; the reader's input comes first.
+            let edges = (0...i).map { "F-->G\($0)" }.joined(separator: "; ")
+            _ = try await renderNow(renderer, doc.replacingOccurrences(of: "E-->F", with: "E-->F; " + edges),
+                                    probe: "(window.dispatchEvent(\(input)), window.scrollTo(0, 50), true)")
+            _ = try await renderer.webView.evaluateJavaScript(Self.releaseMermaid)
+            try await waitForMermaid(renderer)
+            let y = try await jsDouble(renderer, "window.scrollY")
+            XCTAssertEqual(y, 50, accuracy: 1, "re-anchored after the reader's \(input)")
+        }
+    }
+
+    /// At the top of the document there is nothing to anchor: text added
+    /// above the title stays in view.
+    func test_insertionAtTheTopOfTheDocumentStaysVisible() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        let y = try await renderNow(renderer, "NEW line at the top.\n\n" + doc, probe: "window.scrollY") as? Double
+        XCTAssertEqual(y ?? -1, 0, accuracy: 0.5)
+    }
+
+    /// With the viewport top in the gap between two blocks, a paragraph
+    /// inserted into that gap stays in view: the block ending above holds.
+    func test_insertionIntoTheGapAtTheViewportTopStaysVisible() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n" + Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        let gapTop = try await jsDouble(renderer, """
+            (() => { const t = \(Self.target); window.scrollTo(0, window.scrollY + t.getBoundingClientRect().top - 4);
+                     return t.previousElementSibling.getBoundingClientRect().bottom; })()
+            """)
+        XCTAssertLessThan(gapTop, 0, "viewport top not in the gap")
+        let inserted = try await renderNow(
+            renderer, doc.replacingOccurrences(of: "TARGET paragraph.", with: "INSERTED paragraph.\n\nTARGET paragraph."),
+            probe: "Array.from(document.querySelectorAll('#content p')).find((p) => p.textContent.includes('INSERTED')).getBoundingClientRect().top"
+        ) as? Double ?? -1
+        XCTAssertEqual(inserted, 4, accuracy: 1, "inserted paragraph scrolled out of view")
+    }
+
+    /// An image above the anchor that loads after the restore is followed.
+    func test_rerenderReanchorsAfterALateImageAbove() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 200, pixelsHigh: 400, bitsPerSample: 8, samplesPerPixel: 4,
+            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let name = UUID().uuidString + ".png"
+        try XCTUnwrap(rep.representation(using: .png, properties: [:])).write(to: root.appendingPathComponent(name))
+
+        let (renderer, window) = try await mermaidWindowRenderer(docRoot: root)
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n" + Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        _ = try await jsDouble(renderer, Self.targetTo100)
+        let pending = try await renderNow(renderer, "![](\(name))\n\n" + doc,
+                                          probe: "!document.querySelector('#content img').complete") as? Bool
+        XCTAssertEqual(pending, true, "image already loaded during render(): the test proves nothing")
+        var loaded = false
+        for _ in 0..<100 where !loaded {
+            try await Task.sleep(for: .milliseconds(50))
+            loaded = try await renderer.webView.evaluateJavaScript(
+                "document.querySelector('#content img').naturalHeight > 0") as? Bool ?? false
+        }
+        XCTAssertTrue(loaded, "image never loaded")
+        try await Task.sleep(for: .milliseconds(300))
+        let top = try await jsDouble(renderer, "\(Self.target).getBoundingClientRect().top")
+        XCTAssertEqual(top, 100, accuracy: 2, "view not re-anchored once the image loaded")
+    }
+
+    /// An edit to the anchored block's own line can't be mapped (another
+    /// block now starts on its old line): the pixel restore keeps the view
+    /// where it was.
+    func test_editingTheAnchoredBlockFallsBackToThePixelRestore() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n" + Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        let before = try await jsDouble(renderer, Self.targetAcrossTop(5))
+        let after = try await renderNow(
+            renderer, "Intro " + (1...60).map { "word\($0)" }.joined(separator: " ") + "\n\n" +
+                doc.replacingOccurrences(of: "TARGET paragraph.", with: "TARGET paragraph, edited."),
+            probe: "window.scrollY") as? Double ?? -1
+        XCTAssertEqual(after, before, accuracy: 0.5)
+    }
+
+    /// Nested list items starting on the same line are told apart by depth,
+    /// so the inner item being read is found again and kept in place.
+    func test_rerenderKeepsTheSameLineNestedItemAnchored() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let long = (1...80).map { "word\($0)" }.joined(separator: " ")
+        let doc = "# Title\n\n" + Self.filler + "\n\n- - INNER " + long + "\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        let inner = "document.querySelector('#content li li')"
+        _ = try await jsDouble(renderer, """
+            (() => { const i = \(inner); window.scrollTo(0, window.scrollY + i.getBoundingClientRect().top + 10); return 0; })()
+            """)
+        let top = try await renderNow(renderer, "Intro line added above.\n\n" + doc,
+                                      probe: "\(inner).getBoundingClientRect().top") as? Double ?? 0
+        XCTAssertEqual(top, -10, accuracy: 1, "same-line nested item not found again")
+    }
+
+    /// Quick Edit opening takes the scroll over: a late diagram no longer
+    /// re-anchors the view.
+    func test_quickEditOpeningEndsReanchoring() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n```mermaid\ngraph TD; A-->B\n```\n\n" +
+            Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        _ = try await jsDouble(renderer, Self.targetTo100)
+        _ = try await renderer.webView.evaluateJavaScript(Self.holdMermaid)
+        let taller = doc.replacingOccurrences(of: "A-->B", with: "A-->B; B-->C; C-->D; D-->E; E-->F")
+        let before = try await renderNow(renderer, taller,
+                                         probe: "(window.markee.setEditStandIn(document.createElement('div')), window.scrollY)")
+            as? Double ?? -1
+        _ = try await renderer.webView.evaluateJavaScript(Self.releaseMermaid)
+        try await waitForMermaid(renderer)
+        let after = try await jsDouble(renderer, "window.markee.setEditStandIn(null), window.scrollY")
+        XCTAssertEqual(after, before, accuracy: 1, "re-anchored after Quick Edit opened")
+    }
+
+    /// A block that loses its box during the settling window (Quick Edit
+    /// hides it) never makes the view jump by the stale offset.
+    func test_boxlessAnchorIsNotReapplied() async throws {
+        let (renderer, window) = try await mermaidWindowRenderer()
+        defer { window.orderOut(nil) }
+        let doc = "# Title\n\n```mermaid\ngraph TD; A-->B\n```\n\n" +
+            Self.filler + "\n\nTARGET " + (1...80).map { "word\($0)" }.joined(separator: " ") + "\n\n" +
+            Self.filler + "\n"
+        _ = try await renderNow(renderer, doc)
+        try await waitForMermaid(renderer)
+        _ = try await jsDouble(renderer, Self.targetAcrossTop(40))
+        _ = try await renderer.webView.evaluateJavaScript(Self.holdMermaid)
+        let taller = doc.replacingOccurrences(of: "A-->B", with: "A-->B; B-->C; C-->D; D-->E; E-->F")
+        let before = try await renderNow(renderer, taller, probe: """
+            (\(Self.target).classList.add('markee-quickedit-source'),
+             document.getElementById('content').append(document.createElement('div')), window.scrollY)
+            """) as? Double ?? -1
+        try await Task.sleep(for: .milliseconds(200))
+        _ = try await renderer.webView.evaluateJavaScript(Self.releaseMermaid)
+        try await waitForMermaid(renderer)
+        let after = try await jsDouble(renderer, "window.scrollY")
+        XCTAssertEqual(after, before, accuracy: 1, "scrolled by the hidden anchor's stale offset")
+    }
+
     /// Export ships the canonical light look and self-contained math fonts.
     func test_exportStandaloneIsLightAndInlinesKaTeXFonts() async throws {
         let webRoot = URL(fileURLWithPath: #filePath)

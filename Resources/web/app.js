@@ -24,9 +24,15 @@
     const getterOf = (proto, p) => Object.getOwnPropertyDescriptor(proto, p).get;
     const CLASS_LIST = getterOf(EL, "classList");
     const CHILD_NODES = getterOf(Node.prototype, "childNodes");
+    const LOCAL_NAME = getterOf(EL, "localName");
     const PARENT_ELEMENT = getterOf(Node.prototype, "parentElement");
+    const FIRST_ELEMENT_CHILD = getterOf(EL, "firstElementChild");
+    const IS_CONNECTED = getterOf(Node.prototype, "isConnected");
+    const INNER_HTML = Object.getOwnPropertyDescriptor(EL, "innerHTML");
     const hasAttr = (e, n) => EL.hasAttribute.call(e, n);
     const getAttr = (e, n) => EL.getAttribute.call(e, n);
+    const setAttr = (e, n, v) => EL.setAttribute.call(e, n, v);
+    const boxOf = (e) => EL.getBoundingClientRect.call(e);
     const removeAttr = (e, n) => EL.removeAttribute.call(e, n);
     const attrNames = (e) => EL.getAttributeNames.call(e);
     const closestOf = (e, sel) => EL.closest.call(e, sel);
@@ -85,6 +91,8 @@
     }
 
     function setEditStandIn(wrapper) {
+        // The open editor owns the scroll from here (focusQuickEdit).
+        if (wrapper) stopSettling();
         if (headingObserver && editWrapper) headingObserver.unobserve(editWrapper);
         editWrapper = wrapper || null;
         if (headingObserver && editWrapper) headingObserver.observe(editWrapper);
@@ -263,6 +271,8 @@
     function render(payload) {
         const article = document.getElementById("content");
         if (!article) return false;
+        stopSettling();
+        const gen = ++renderGen;
         isReadOnly = !!payload.readOnly;
         const isNav = !!payload.navigated;   // true on cross-file navigation
         // Re-render invalidates find ranges; reset the Swift counter to the
@@ -285,9 +295,12 @@
         }
         if (payload.docBase) base.setAttribute("href", payload.docBase);
 
-        // Preserve scroll position
+        // Preserve scroll position: by content when the block being read can
+        // be found again, by pixels otherwise.
         const prevScroll = window.scrollY;
         const prevHeight = document.documentElement.scrollHeight;
+        const anchor = !isNav && lastSource !== null ? captureScrollAnchor(article) : null;
+        const oldSource = lastSource;
 
         currentFileName = payload.fileName || "";
 
@@ -317,6 +330,7 @@
         article.innerHTML = html;
         dropClobberingNames(article);
         dropForgedStamps(article, stampKey);
+        lastSource = payload.source || "";
 
         // Document stats for the native word-count pill — computed here, before
         // decorateContent injects chrome text ("Copy", language badges) and
@@ -390,16 +404,23 @@
         // Mermaid — the 2.5 MB bundle is loaded on demand only when the
         // document actually contains a diagram. Diagram-free renders never
         // pay the parse cost (matters most for fresh Quick Look processes).
-        if (article.querySelector("pre.mermaid")) {
-            ensureMermaid(() => runMermaid(article));
+        // Unchanged diagrams come from the cache now, before the scroll is
+        // restored, so only new ones change height later.
+        const diagrams = prepareMermaid(article);
+        if (diagrams.total) {
+            ensureMermaid(() => runMermaid(article, gen, false));
         }
 
         // Restore scroll — but a navigation lands at the top of the new doc
         // (then jumps to a fragment if the link had one). Same-file re-renders
         // keep the reader's position.
+        const anchorEl = anchor ? findScrollAnchor(article, anchor, oldSource, lastSource) : null;
         if (isNav) {
             window.scrollTo(0, 0);
             if (payload.scrollTo) scrollToHeading(payload.scrollTo);
+        } else if (anchorEl) {
+            scrollToAnchor(anchorEl, anchor);
+            if (!readOnly) startSettling(article, anchorEl, anchor, gen, diagrams.uncached === 0);
         } else {
             const newHeight = document.documentElement.scrollHeight;
             const ratio = prevHeight > 0 ? prevScroll / prevHeight : 0;
@@ -413,6 +434,120 @@
         return true;
     }
 
+    // ---- content-anchored scroll ------------------------------------------
+    let renderGen = 0;
+    let lastSource = null;     // the source the page shows, for mapping lines
+
+    // The innermost stamped block straddling the viewport top. With none (the
+    // top falls in a gap), the last block ending above it, held by its
+    // bottom edge, so text inserted into the gap stays in view; with none of
+    // those either (the top of the document), null: the pixel restore keeps
+    // scrollY. Boxless blocks (display: contents wrappers, a block hidden
+    // behind Quick Edit) report an all-zero rect and are skipped.
+    function captureScrollAnchor(article) {
+        let best = null, above = null;
+        for (const e of article.querySelectorAll("[data-line]")) {
+            const r = boxOf(e);
+            if (r.width === 0 && r.height === 0) continue;
+            if (r.top > 0) {
+                if (!best && above) best = { el: above.el, offset: above.bottom, edge: "bottom" };
+                break;
+            }
+            if (r.bottom > 0) best = { el: e, offset: r.top, edge: "top" };
+            else above = { el: e, bottom: r.bottom };
+        }
+        if (!best) return null;
+        const line = Number(getAttr(best.el, "data-line"));
+        if (!Number.isInteger(line)) return null;
+        const tag = LOCAL_NAME.call(best.el);
+        return { line, tag, depth: sameLineDepth(best.el, article, line, tag), offset: best.offset, edge: best.edge };
+    }
+
+    // ul > li > p (and nested lists) can share a start line; same-line,
+    // same-tag blocks nest, so their depth picks the same one back.
+    function sameLineDepth(el, article, line, tag) {
+        let depth = 0;
+        for (let p = PARENT_ELEMENT.call(el); p && p !== article; p = PARENT_ELEMENT.call(p)) {
+            if (LOCAL_NAME.call(p) === tag && Number(getAttr(p, "data-line")) === line) depth++;
+        }
+        return depth;
+    }
+
+    function findScrollAnchor(article, anchor, oldSource, newSource) {
+        const line = window.markeeUtil.mapLineThroughEdit(oldSource, newSource, anchor.line);
+        if (line === null) return null;
+        for (const e of article.querySelectorAll('[data-line="' + line + '"]')) {
+            if (LOCAL_NAME.call(e) !== anchor.tag || sameLineDepth(e, article, line, anchor.tag) !== anchor.depth) continue;
+            const r = boxOf(e);
+            return r.width === 0 && r.height === 0 ? null : e;
+        }
+        return null;
+    }
+
+    // Instant on purpose: this restores a position, it isn't a jump. A block
+    // that lost its box since (Quick Edit hid it) reads as all zeros: leave
+    // the view alone rather than scroll by the stale offset.
+    function scrollToAnchor(el, anchor) {
+        if (!IS_CONNECTED.call(el)) return;
+        const r = boxOf(el);
+        if (r.width === 0 && r.height === 0) return;
+        const dy = (anchor.edge === "bottom" ? r.bottom : r.top) - anchor.offset;
+        if (Math.abs(dy) >= 0.5) window.scrollTo(0, window.scrollY + dy);
+    }
+
+    // Diagrams drawn and images decoded after the restore move the anchor;
+    // follow it until they are all in (or 2 s pass), unless the reader
+    // scrolls first. Never in readOnly (Quick Look).
+    let settling = null;
+
+    function stopSettling() {
+        if (!settling) return;
+        if (settling.observer) settling.observer.disconnect();
+        clearTimeout(settling.timer);
+        settling = null;
+    }
+
+    function startSettling(article, el, anchor, gen, mermaidDone) {
+        stopSettling();
+        const s = { gen, mermaidDone, images: 0 };
+        settling = s;
+        s.reapply = () => {
+            if (settling !== s) return;
+            scrollToAnchor(el, anchor);
+            if (s.mermaidDone && s.images === 0) stopSettling();
+        };
+        article.querySelectorAll("img").forEach((img) => {
+            // Images above the anchor move it; with a bottom edge, so do its own.
+            const pos = EL.compareDocumentPosition.call(img, el);
+            const moves = (pos & Node.DOCUMENT_POSITION_FOLLOWING) ||
+                (anchor.edge === "bottom" && (pos & Node.DOCUMENT_POSITION_CONTAINS));
+            if (img.complete || !moves) return;
+            s.images++;
+            const done = () => { s.images--; s.reapply(); };
+            img.addEventListener("load", done, { once: true });
+            img.addEventListener("error", done, { once: true });
+        });
+        if ("ResizeObserver" in window) {
+            s.observer = new ResizeObserver(() => s.reapply());
+            s.observer.observe(article);
+        }
+        s.timer = setTimeout(() => { if (settling === s) stopSettling(); }, 2000);
+        s.reapply();
+    }
+
+    function mermaidSettled(gen) {
+        if (!settling || settling.gen !== gen) return;
+        settling.mermaidDone = true;
+        settling.reapply();
+    }
+
+    // Not `scroll`: our own scrollTo fires that.
+    const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " ", "Spacebar"]);
+    window.addEventListener("wheel", stopSettling, { capture: true, passive: true });
+    window.addEventListener("touchstart", stopSettling, { capture: true, passive: true });
+    window.addEventListener("mousedown", stopSettling, true);
+    window.addEventListener("keydown", (ev) => { if (SCROLL_KEYS.has(ev.key)) stopSettling(); }, true);
+
     // decodeURIComponent throws on stray `%` (e.g. `#50%-off`); fall back raw.
     function safeDecode(s) {
         try { return decodeURIComponent(s); } catch (_) { return s; }
@@ -421,6 +556,7 @@
     // As in HTML's own fragment lookup, a legacy `<a name="…">` (common in
     // READMEs converted from HTML) is the target when no element has the id.
     function scrollToHeading(id) {
+        stopSettling();
         const content = document.getElementById("content");
         const el = document.getElementById(id) ||
             (content && content.querySelector('a[name="' + CSS.escape(String(id)) + '"]'));
@@ -493,20 +629,123 @@
     // over the same <pre> fight over its contents ("x.firstChild is null").
     let mermaidQueue = Promise.resolve();
 
-    function runMermaid(article) {
+    // Drawn SVG markup by theme + epoch + source, kept across renders so an
+    // unchanged diagram is never laid out again. The epoch moves on every
+    // clear (theme, settings, zoom), so a run that started before a clear
+    // can't store what it drew under the new settings.
+    const mermaidCache = new Map();
+    let mermaidEpoch = 0;
+    let mermaidIdSeq = 0;
+    // The source each diagram had at render time, read by us, not from the
+    // document's own (forgeable) attributes.
+    const mermaidSources = new WeakMap();
+
+    const mermaidKey = (source) => mermaidTheme() + "\n" + mermaidEpoch + "\n" + source;
+
+    function clearMermaidCache() {
+        mermaidCache.clear();
+        mermaidEpoch++;
+    }
+
+    // The ids a Mermaid SVG cross-references (markers, url(#…) refs, the
+    // scoped <style>, aria-labelledby) begin with the root svg's
+    // `mermaid-<Date.now()>`, so a copy gets a fresh root in a namespace
+    // Mermaid never emits. (Sequence diagrams also emit fixed `actorN` ids
+    // that every drawing shares, cached or not.) The root ends in a digit;
+    // the lookahead keeps `mermaid-12` out of `mermaid-123`.
+    function reIdSvg(markup, id) {
+        const m = /^\s*<svg\b[^>]*?\sid="([^"]+)"/.exec(markup);
+        if (!m) return markup;
+        const root = m[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return markup.replace(new RegExp(root + "(?![0-9])", "g"), id);
+    }
+    const nextMermaidId = () => "markee-mermaid-" + (++mermaidIdSeq);
+
+    const mermaidSvgOf = (el) => {
+        const svg = FIRST_ELEMENT_CHILD.call(el);
+        return svg && LOCAL_NAME.call(svg) === "svg" ? svg : null;
+    };
+
+    // Runs during render(): records each diagram's source and swaps in the
+    // cached drawing where there is one, marked as Mermaid marks its own.
+    function prepareMermaid(article) {
+        const els = article.querySelectorAll("pre.mermaid");
+        let uncached = 0;
+        els.forEach((el) => {
+            const source = TEXT_CONTENT.get.call(el);
+            mermaidSources.set(el, source);
+            removeAttr(el, "data-processed");
+            const svg = mermaidLib() ? mermaidCache.get(mermaidKey(source)) : undefined;
+            if (svg === undefined) { uncached++; return; }
+            INNER_HTML.set.call(el, reIdSvg(svg, nextMermaidId()));
+            setAttr(el, "data-processed", "true");
+        });
+        return { total: els.length, uncached };
+    }
+
+    // Only a clean drawing is cached: Mermaid's error output is a <div>
+    // around an svg[aria-roledescription=error] with an .error-icon.
+    function harvestMermaid(pending) {
+        pending.forEach(({ el, source, key }) => {
+            if (!IS_CONNECTED.call(el) || mermaidSources.get(el) !== source) return;
+            const svg = mermaidSvgOf(el);
+            if (!svg || getAttr(svg, "aria-roledescription") === "error" || svg.querySelector(".error-icon")) return;
+            mermaidCache.set(key, INNER_HTML.get.call(el));
+        });
+    }
+
+    // Mermaid removes, then draws into, whatever element already has the id
+    // it picks (`mermaid-<Date.now()>`): two diagrams drawn in the same
+    // millisecond put the second into the first one's <svg>. Each drawing
+    // moves to our namespace before the next is drawn.
+    function reIdDrawn(pending, id) {
+        for (const { el } of pending) {
+            const svg = mermaidSvgOf(el);
+            if (!svg || getAttr(svg, "id") !== id) continue;
+            INNER_HTML.set.call(el, reIdSvg(INNER_HTML.get.call(el), nextMermaidId()));
+            return;
+        }
+    }
+
+    function pruneMermaidCache(article) {
+        const keep = new Set();
+        article.querySelectorAll("pre.mermaid").forEach((el) => {
+            if (mermaidSources.has(el)) keep.add(mermaidKey(mermaidSources.get(el)));
+        });
+        for (const k of Array.from(mermaidCache.keys())) if (!keep.has(k)) mermaidCache.delete(k);
+    }
+
+    // Draws the diagrams render() couldn't take from the cache. A run queued
+    // for an older render does nothing (its DOM is gone; the newer render
+    // queued its own). `redraw` (theme change) draws every diagram again.
+    function runMermaid(article, gen, redraw) {
         const mermaid = mermaidLib();
         if (!mermaid) return;
         mermaidQueue = mermaidQueue.then(() => {
+            if (gen !== renderGen) return;
             // The theme may have changed while no diagram was on screen.
             if (mermaidTheme() !== mermaidThemeInUse) initMermaid();
+            const epoch = mermaidEpoch;
+            const pending = [];
             article.querySelectorAll("pre.mermaid").forEach((el) => {
-                // Mermaid replaces the source with its SVG; keep the source so
-                // a theme change can redraw the diagram.
-                if (!el.hasAttribute("data-processed")) el.dataset.mermaidSource = el.textContent;
-                else if (el.dataset.mermaidSource !== undefined) el.textContent = el.dataset.mermaidSource;
-                el.removeAttribute("data-processed");
+                const source = mermaidSources.has(el) ? mermaidSources.get(el) : TEXT_CONTENT.get.call(el);
+                if (redraw && hasAttr(el, "data-processed")) {
+                    TEXT_CONTENT.set.call(el, source);
+                    removeAttr(el, "data-processed");
+                }
+                if (hasAttr(el, "data-processed")) return;
+                pending.push({ el, source, key: mermaidKey(source) });
             });
-            return mermaid.run({ querySelector: "#content pre.mermaid" });
+            // mermaid.run rejects with the first error only after drawing
+            // every node, so the good ones are harvested either way.
+            const finish = () => {
+                if (epoch === mermaidEpoch) harvestMermaid(pending);
+                pruneMermaidCache(article);
+                if (!redraw) mermaidSettled(gen);
+            };
+            if (!pending.length) { finish(); return; }
+            return mermaid.run({ nodes: pending.map((p) => p.el), postRenderCallback: (id) => reIdDrawn(pending, id) })
+                .then(finish, (e) => { finish(); throw e; });
         }).catch((e) => {
             post("error", { message: "Diagram rendering failed: " + errMsg(e) });
         });
@@ -566,7 +805,6 @@
         "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
         "h4", "h5", "h6", "header", "hgroup", "hr", "legend", "li", "main", "menu", "nav", "ol", "p", "pre",
         "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul"]);
-    const LOCAL_NAME = getterOf(EL, "localName");
     const isFindBlock = (el, name) =>
         FIND_BLOCK_TAGS.has(name) || (name === "span" && classListOf(el).contains("katex"));
 
@@ -649,6 +887,7 @@
     }
 
     function scrollRangeIntoView(range) {
+        stopSettling();
         const rect = range.getBoundingClientRect();
         if (rect.top < 0 || rect.bottom > window.innerHeight) {
             window.scrollTo({ top: window.scrollY + rect.top - window.innerHeight * 0.3, behavior: scrollBehavior() });
@@ -900,8 +1139,9 @@ ${cssParts.join("\n\n")}
     // Mermaid output uniformly. Invalid/non-positive factors reset to 1.
     function setZoom(factor) {
         const f = Number(factor);
-        document.documentElement.style.zoom =
-            (Number.isFinite(f) && f > 0) ? String(f) : "1";
+        const zoom = (Number.isFinite(f) && f > 0) ? String(f) : "1";
+        if (document.documentElement.style.zoom !== zoom) clearMermaidCache();
+        document.documentElement.style.zoom = zoom;
     }
 
     // ---- settings / theming -------------------------------------------------
@@ -912,6 +1152,9 @@ ${cssParts.join("\n\n")}
     function applySettings(s) {
         s = s || {};
         const root = document.documentElement;
+        // Base font and custom CSS can change the text metrics diagrams were
+        // laid out with.
+        clearMermaidCache();
 
         // Theme override: system clears the attribute (OS governs); light/dark
         // force it. The dark highlight.js sheet is OS-gated by default; retarget
@@ -987,10 +1230,11 @@ ${cssParts.join("\n\n")}
     // the effective theme changes (Preferences override or OS appearance).
     function redrawMermaidIfThemeChanged() {
         if (mermaidThemeInUse === null || mermaidTheme() === mermaidThemeInUse) return;
+        clearMermaidCache();
         const article = document.getElementById("content");
         if (!mermaidLib() || !article || !article.querySelector("pre.mermaid")) return;
         initMermaid();
-        runMermaid(article);
+        runMermaid(article, renderGen, true);
     }
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redrawMermaidIfThemeChanged);
 

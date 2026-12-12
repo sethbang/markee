@@ -117,6 +117,10 @@ All notable changes to Markee are documented here. Format roughly follows
 - Find matches phrases across bold, italic, links, inline code and
   highlighted code within a paragraph or block, and no longer misplaces
   highlights (or stops counting) in text containing a capital İ.
+- Saving a file no longer moves the preview away from the paragraph you are
+  reading, even with Mermaid diagrams or images above it.
+- Unchanged Mermaid diagrams are no longer redrawn on every save, so their
+  source text no longer flashes.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media
