@@ -161,7 +161,8 @@ jobs:
 
       - name: Verify Developer ID signature
         run: |
-          if codesign -dvv Markee.app 2>&1 | grep -q "Signature=adhoc"; then
+          SIGNATURE_INFO=$(codesign -dvv Markee.app 2>&1 || true)
+          if grep -q "Signature=adhoc" <<< "$SIGNATURE_INFO"; then
             echo "::error::Markee.app is ad-hoc signed — Developer ID certificate import failed"
             exit 1
           fi

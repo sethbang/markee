@@ -19,7 +19,8 @@ if [ ! -d "$APP" ]; then
 fi
 
 # Refuse an ad-hoc bundle — notarization needs a Developer ID signature.
-if codesign -dvv "$APP" 2>&1 | grep -q "Signature=adhoc"; then
+SIGNATURE_INFO=$(codesign -dvv "$APP" 2>&1 || true)
+if grep -q "Signature=adhoc" <<< "$SIGNATURE_INFO"; then
     echo "notarize-app: '$APP' is ad-hoc signed — run a Developer ID build first" >&2
     exit 1
 fi
@@ -56,7 +57,7 @@ set -e
 echo "$SUBMIT_OUTPUT"
 SUBMISSION_ID=$(echo "$SUBMIT_OUTPUT" | awk -F': *' '/^ *id:/{print $2; exit}')
 
-if ! echo "$SUBMIT_OUTPUT" | grep -qE '^[[:space:]]*status: Accepted[[:space:]]*$'; then
+if ! grep -qE '^[[:space:]]*status: Accepted[[:space:]]*$' <<< "$SUBMIT_OUTPUT"; then
     if [ -n "$SUBMISSION_ID" ]; then
         echo "notarize-app: notarization was not Accepted — fetching the log" >&2
         xcrun notarytool log "$SUBMISSION_ID" "${CRED_ARGS[@]}" >&2 || true
