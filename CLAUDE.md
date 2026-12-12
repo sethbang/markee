@@ -67,10 +67,16 @@ two Quick Look extensions under `Contents/PlugIns/`.
     WebView, plus the workspace search palette overlay (↑/↓ move
     `searchSelection` via a window-scoped `NSEvent` keyDown monitor, since
     `onKeyPress` needs macOS 14; it passes keys through during IME
-    composition; ↩ opens the selected row)
+    composition; ↩ opens the selected row). `PreviewContent` forwards a
+    changed `fileURL` (a renamed/moved document) to
+    `PreviewController.documentMoved(to:)`
+  - `RenameFollow.swift` — pure rename/move-follow decision (injected file
+    system queries) and the one path normaliser (`pathKey`/`samePath`, which
+    reads the disk to resolve symlinked folders)
   - `WorkspaceModel.swift` / `NavigationHistory.swift` / `WorkspaceSearch.swift`
     — Phase 5 docs-navigation units: the workspace root + `.md` index + file
-    tree (`ObservableObject`), the pure back/forward stack, and full-text
+    tree (`ObservableObject`), the back/forward stack (pure except
+    `replacing`, which compares paths through `RenameFollow.samePath`), and full-text
     search with pure ranking and palette-selection (`movedSelection`, clamped)
     functions. `PreviewController` wires them together.
   - `FileWatcher.swift` — kqueue-backed (DispatchSource) with atomic-save
@@ -429,7 +435,7 @@ two Quick Look extensions under `Contents/PlugIns/`.
   every assignment toggles the process-wide sudden-termination count; that
   hold is what keeps Info.plist's `NSSupportsSuddenTermination` safe.
   `onJSCall`, `jsResult`, `writeFile`, `appBundleURL`, `discardPrompt`,
-  `onAnnounce`, `findPasteboard` and the `suddenTermination:` init parameter are test hooks.
+  `onAnnounce`, `findPasteboard`, `renameFollowDelay`, `renameFileSystem` and the `suddenTermination:` init parameter are test hooks.
 - **Renaming the app means updating four things in lockstep**: bundle id (`com.markee.preview`), URL schemes (`markee-app`, `markee-doc`), JS global (`window.markee`), and the `webkit.messageHandlers` name (`markee`).
 - **The custom titlebar relies on `WindowAccessor` flipping `titlebarAppearsTransparent` / `titleVisibility` / `.fullSizeContentView` on the host `NSWindow`.** SwiftUI's `.toolbar` modifier reintroduces a toolbar area — don't add it back. The traffic-light gutter in `MarkeeTitlebar` is reserved by `leftGutter: 78` and mirrored on the right; the centered filename's symmetric inset (`titleInset`) is derived from the gutter plus the toggle and chevron widths, so adding a titlebar control means adding its width there. The filename truncates (middle) rather than drawing under the controls.
 - **`pickActiveHeading` (util.js) and the IntersectionObserver (app.js) are paired.** The observer uses `rootMargin: "0px 0px -80% 0px"` to fire when a heading enters the top 20% of the viewport; the helper picks the last heading whose top is ≤ 20% of viewport height. If you change one, change the other to match.
@@ -551,6 +557,36 @@ two Quick Look extensions under `Contents/PlugIns/`.
   as a value and never call `confirmDiscardQuickEdit` themselves; mutating
   `history` directly or asking first brings back dropped edits and stale
   titles.
+- **A renamed or moved document is followed, never navigated to.** The
+  controller keeps two URLs: `documentURL` (the window's NSDocument file as
+  SwiftUI last reported it) and `fileURL` (what the window shows). SwiftUI
+  re-runs the `DocumentGroup` closure with the new URL but keeps the
+  `@StateObject` controller, so `PreviewContent`'s `.onChange(of: fileURL)`
+  calls `documentMoved(to:)`. Paths are compared only through
+  `RenameFollow.samePath` (the new URL can arrive as `/private/tmp/…` for a
+  `/tmp/…` file, and the old path no longer exists). The window follows only
+  if it was showing the document, and only if `RenameFollow.shouldFollow`
+  agrees after a ~0.3 s debounce: a Markdown file, outside any Trash, whose
+  old path is gone or is the same inode (an editor's backup-rename save puts
+  a different file back there). `retarget` never goes through `navigate()`:
+  no discard prompt, history push, `navigated`/scroll reset or "documents
+  previewed" count, and an open Quick Edit stays open (its save writes to the
+  new path through `writeBack`). It rewrites the old URL inside
+  `NavigationHistory` (`replacing`), re-spells the path through the workspace
+  root when it is still under it (otherwise the URL is kept and the next
+  render re-infers the root: `adoptRootIfOutside` runs on every render, so
+  Back/Forward to an entry outside the current root works too; while a Quick
+  Edit is open nothing renders, so the root, sandbox and wiki index stay on
+  the old root the page was built against until the edit closes, and after an
+  in-root move to another folder the page's `<base href>` names the old folder
+  until then), starts a fresh watcher
+  (old watchers' queued callbacks are dropped by `watchGeneration`), clears
+  only the moved-or-deleted banner, and re-renders from disk unless an edit
+  is open, never counting it as a re-render watched. Known and deliberately
+  unfixed: after in-window navigation the NSDocument still names the file the
+  window opened with, so reopening that file from Finder or Open Recent
+  focuses this window showing the navigated file; `DocumentGroup` offers no
+  documented hook to reroute it.
 - **Wiki-links resolve against `state.env.wikiIndex` ({stem → markee-doc url}),
   passed in the render payload.** With no index (Quick Look / `readOnly`) every
   `[[link]]` degrades to a non-navigating broken span. The rule lives in

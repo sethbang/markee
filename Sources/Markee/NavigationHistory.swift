@@ -1,7 +1,8 @@
 import Foundation
 
-/// Back/forward stack of document URLs. Pure value type — the authoritative
-/// model behind the titlebar chevrons and ⌘[/⌘].
+/// Back/forward stack of document URLs. Value type — the authoritative
+/// model behind the titlebar chevrons and ⌘[/⌘]. Pure except `replacing`,
+/// which compares paths through `RenameFollow.samePath` (reads the disk).
 struct NavigationHistory {
     private(set) var stack: [URL]
     private(set) var index: Int
@@ -34,5 +35,17 @@ struct NavigationHistory {
         guard canGoForward else { return nil }
         index += 1
         return stack[index]
+    }
+}
+
+extension NavigationHistory {
+    /// Every entry naming `old` (any spelling) now names `new`; the position
+    /// is unchanged. A renamed document stays reachable by Back/Forward.
+    /// Touches the disk: `samePath` resolves symlinked folders.
+    func replacing(_ old: URL, with new: URL) -> NavigationHistory {
+        var copy = self
+        let moved = new.standardizedFileURL
+        copy.stack = stack.map { RenameFollow.samePath($0, old) ? moved : $0 }
+        return copy
     }
 }

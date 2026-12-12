@@ -121,6 +121,10 @@ All notable changes to Markee are documented here. Format roughly follows
   reading, even with Mermaid diagrams or images above it.
 - Unchanged Mermaid diagrams are no longer redrawn on every save, so their
   source text no longer flashes.
+- Renaming or moving the open Markdown file in Finder or from the shell no
+  longer shows a "moved or deleted" banner: the window follows the file to
+  its new name, keeping your place, back/forward history and any open
+  Quick Edit.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media
