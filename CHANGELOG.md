@@ -125,6 +125,8 @@ All notable changes to Markee are documented here. Format roughly follows
   longer shows a "moved or deleted" banner: the window follows the file to
   its new name, keeping your place, back/forward history and any open
   Quick Edit.
+- Touching a file, changing its permissions or tags, or re-saving it
+  unchanged no longer redraws the preview or clears your find results.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media
@@ -166,6 +168,22 @@ All notable changes to Markee are documented here. Format roughly follows
 - Landing site: images and fonts cache as intended, off-screen screenshots
   load lazily, link previews carry proper metadata, the editor count is
   corrected to six, and the site's CSP no longer allows inline styles.
+- Performance: saving a Quick Edit redraws the preview once instead of
+  twice, and saving in a large workspace no longer resends the whole
+  wiki-link index to the preview.
+- Performance: the Files sidebar and workspace search no longer re-scan the
+  whole folder each time you show the Files tab or press ⌘P (a scan from the
+  last 5 seconds is reused), Open Folder scans once instead of twice, and a
+  scan stops after 200,000 entries, so huge folders of generated files no
+  longer keep the disk busy.
+- Performance: workspace search no longer lowercases every file again on
+  each keystroke, and its in-memory file cache is capped (least recently
+  used files are dropped first) and forgets deleted files.
+- Performance: the Files sidebar no longer rebuilds its list on unrelated
+  preview updates (scrolling past headings, word counts, find results), so
+  large expanded workspaces stay responsive.
+- Performance: Quick Look previews and thumbnails build the remote-content
+  block list once instead of for every file.
 
 ## [1.3.0] — 2026-10-30
 

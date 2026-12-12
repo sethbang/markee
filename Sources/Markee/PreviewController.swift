@@ -36,7 +36,7 @@ struct OutlineEntry: Identifiable, Hashable {
 final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate {
     enum SidebarMode { case outline, files }
     @Published var sidebarMode: SidebarMode = .outline {
-        didSet { if sidebarMode == .files { workspace.rebuild() } }   // refresh on show
+        didSet { if sidebarMode == .files && oldValue != .files { workspace.refreshIfStale() } }
     }
 
     @Published var outline: [OutlineEntry] = []
@@ -75,6 +75,20 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     private var lastGoodSource: String = ""
     private var templateLoaded = false
     private var pendingRender: String?
+    /// What the live page last rendered; nil once the page is fresh or a
+    /// render failed, so the next one always goes through.
+    private var lastRendered: RenderInputs?
+    /// The wiki index the live page holds; nil for a fresh page (or after a
+    /// failed render), so the next render sends it in full. Renders omit it
+    /// while unchanged: it can run to ~0.5 MB at the walk's file cap.
+    private var pageWikiIndex: [String: String]?
+
+    private struct RenderInputs: Equatable {
+        let source: String
+        let fileName: String
+        let docBase: String
+        let wikiIndex: [String: String]
+    }
     private var didApplyInitialPin = false
     private var indexPopulated = false
     // Applies pinState to the NSWindow; mutate pinState first, then call update.
@@ -87,13 +101,15 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     ///   - appBundleURL: the bundle whose files are never Quick-Editable
     ///     (tests only; the xctest host isn't the app).
     ///   - suddenTermination: tests only; observes the disable/enable calls.
+    ///   - workspaceClock: tests only; the workspace walk's freshness clock.
     init(fileURL: URL, webRoot: URL? = nil, appBundleURL: URL = Bundle.main.bundleURL,
-         suddenTermination: SuddenTerminationGuard = SuddenTerminationGuard()) {
+         suddenTermination: SuddenTerminationGuard = SuddenTerminationGuard(),
+         workspaceClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.fileURL = fileURL
         self.documentURL = fileURL.standardizedFileURL
         self.suddenTermination = suddenTermination
         self.bundleHandler = webRoot.map(BundleSchemeHandler.init(webRoot:)) ?? BundleSchemeHandler()
-        self.workspace = WorkspaceModel(documentURL: fileURL)
+        self.workspace = WorkspaceModel(documentURL: fileURL, now: workspaceClock)
         self.docHandler = DocSchemeHandler(docRoot: workspace.root)
 
         let config = WKWebViewConfiguration()
@@ -232,8 +248,9 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         return true
     }
 
-    private func openSearchPalette() {
-        workspace.rebuild()        // refresh the file list before searching
+    /// Not private only so tests can open the palette (the ⌘P command).
+    func openSearchPalette() {
+        workspace.refreshIfStale()
         showSearchPalette = true
     }
 
@@ -332,8 +349,10 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
                 if !ownWrite { self.noticeDiskChangeDuringEdit() }
                 return
             }
-            if !ownWrite { UsageTracker.shared.recordRerender() }
-            self.loadFromDisk(reason: "fs-change")
+            // A touch, an xattr write or the event for our own Quick Edit
+            // save (already rendered) leaves nothing new to show.
+            let rendered = self.loadFromDisk(reason: "fs-change", skipIfUnchanged: true)
+            if rendered && !ownWrite { UsageTracker.shared.recordRerender() }
         })
     }
 
@@ -356,12 +375,13 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         return (try? Data(contentsOf: fileURL.resolvingSymlinksInPath())) == written
     }
 
-    private func loadFromDisk(reason: String) {
+    @discardableResult
+    private func loadFromDisk(reason: String, skipIfUnchanged: Bool = false) -> Bool {
         refreshCanQuickEdit()
-        guard let source = readCurrentFile() else { return }
+        guard let source = readCurrentFile() else { return false }
         self.errorBanner = nil
         self.lastGoodSource = source
-        render(source: source)
+        return render(source: source, skipIfUnchanged: skipIfUnchanged)
     }
 
     /// Read the open file (encoding-tolerant), or show why not and return nil.
@@ -380,8 +400,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     private func callJS(_ function: String, _ args: Any...,
                         completion: (@MainActor @Sendable (Any?, Error?) -> Void)? = nil) {
         onJSCall?(function, args)
-        if let jsResult {
-            completion?(jsResult(function), nil)
+        if jsResult != nil || jsError != nil {
+            completion?(jsResult?(function) ?? nil, jsError?(function))
             return
         }
         guard let data = try? JSONSerialization.data(withJSONObject: args, options: [.fragmentsAllowed]),
@@ -393,19 +413,32 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
 
     // MARK: - Render
 
-    private func render(source: String) {
+    /// Returns false only when `skipIfUnchanged` found the page already
+    /// showing exactly these inputs.
+    @discardableResult
+    private func render(source: String, skipIfUnchanged: Bool = false) -> Bool {
         if !templateLoaded {
             pendingRender = source
-            return
+            return true
         }
         adoptRootIfOutside()
+        let inputs = RenderInputs(source: source, fileName: fileURL.lastPathComponent,
+                                  docBase: WorkspaceModel.docBase(for: fileURL, root: workspace.root),
+                                  wikiIndex: workspace.wikiIndex)
+        if skipIfUnchanged, inputs == lastRendered, !pendingNavigated, pendingScrollTo.isEmpty {
+            return false
+        }
+        lastRendered = inputs
         var payload: [String: Any] = [
-            "source": source,
-            "fileName": fileURL.lastPathComponent,
-            "docBase": WorkspaceModel.docBase(for: fileURL, root: workspace.root),
-            "wikiIndex": workspace.wikiIndex,
+            "source": inputs.source,
+            "fileName": inputs.fileName,
+            "docBase": inputs.docBase,
             "readOnly": false
         ]
+        if inputs.wikiIndex != pageWikiIndex {
+            payload["wikiIndex"] = inputs.wikiIndex
+            pageWikiIndex = inputs.wikiIndex
+        }
         if pendingNavigated {
             payload["navigated"] = true
             pendingNavigated = false
@@ -416,9 +449,12 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         }
         callJS("render", payload) { [weak self] _, err in
             if let err {
+                self?.lastRendered = nil
+                self?.pageWikiIndex = nil
                 self?.errorBanner = "Render error: \(err.localizedDescription)"
             }
         }
+        return true
     }
 
     /// The root must contain the shown file: its `<base href>`, wiki-links and
@@ -684,6 +720,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
                 pendingRender = sourceForFreshPage()
             }
             templateLoaded = true
+            lastRendered = nil
+            pageWikiIndex = nil
             if let pending = pendingRender {
                 pendingRender = nil
                 render(source: pending)
@@ -697,6 +735,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         case .outline(let items):
             outline = items
         case .error(let text):
+            // The next load clears the banner, so it must not be skipped.
+            lastRendered = nil
             errorBanner = text
         case .taskToggle(let line, let checked):
             toggleTask(atLine: line, checked: checked)
@@ -745,6 +785,9 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         let rendered = lastGoodSource
         switch writeBack({ TaskToggle.toggledText($0, matching: rendered, line: line, checked: checked) }) {
         case .ok:
+            // The page flipped the box itself, so it no longer shows the last
+            // render: the watcher's event must render even if the bytes match.
+            lastRendered = nil
             if checked { UsageTracker.shared.recordBoxChecked() }
         case .drifted:
             if quickEdit.open { noticeDiskChangeDuringEdit() }
@@ -1088,6 +1131,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     var onJSCall: ((String, [Any]) -> Void)?
     /// Tests only: answers `callJS` in place of the page.
     var jsResult: ((String) -> Any?)?
+    /// Tests only: fails `callJS` in place of the page (nil: no error).
+    var jsError: ((String) -> Error?)?
     /// Tests only: replaces the VoiceOver announcement.
     var onAnnounce: ((String) -> Void)?
     /// The system find pasteboard ⌘E writes; a private one in tests.
@@ -1281,7 +1326,8 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         let previous = quickEdit
         let outcome = writeBack(beforeWrite: {
             // Cleared before the write so the watcher's event for our own write
-            // is an ordinary re-render, not an outside change during the edit.
+            // is an ordinary (skipped: rendered below) change, not an outside
+            // change during the edit.
             quickEdit = QuickEditState()
         }, {
             BlockEdit.replacing($0, start: start, end: end, expected: original, with: replacement)

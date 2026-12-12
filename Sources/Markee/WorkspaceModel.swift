@@ -7,11 +7,33 @@ import MarkeeKit
 @MainActor
 final class WorkspaceModel: ObservableObject {
     @Published private(set) var root: URL
-    @Published private(set) var fileTree: [FileNode] = []
+    @Published private(set) var fileTree: [FileNode] = [] { didSet { rowsCache = nil } }
     /// Ids of the expanded folders in the file tree. Folders start collapsed (a
     /// messy Downloads folder fully expanded is unnavigable); the open file's
     /// folders are revealed. Lives here so it survives sidebar-mode switches.
-    @Published var expandedFolders: Set<String> = []
+    @Published var expandedFolders: Set<String> = [] {
+        didSet { if expandedFolders != oldValue { rowsCache = nil } }
+    }
+    /// `visibleRows` of the current tree and expansion, built on first read:
+    /// the sidebar body re-runs on updates that change neither.
+    var displayedRows: [FileTreeItem] {
+        if let rowsCache { return rowsCache }
+        let rows = Self.visibleRows(fileTree, expanded: expandedFolders)
+        rowsCache = rows
+        displayedRowsBuilds += 1
+        return rows
+    }
+    private var rowsCache: [FileTreeItem]?
+
+    /// Expands `fileURL`'s folders, adding (never removing) so navigating
+    /// keeps any folders the user opened. Publishes nothing when they're
+    /// already open: every publish re-runs the file tree's body.
+    func reveal(_ fileURL: URL) {
+        let ids = Self.folderIDsRevealing(fileURL, root: root)
+        if !expandedFolders.isSuperset(of: ids) { expandedFolders.formUnion(ids) }
+    }
+    /// Times `displayedRows` was rebuilt (test hook).
+    private(set) var displayedRowsBuilds = 0
     /// stem (lowercased filename, no extension) → resolvable markee-doc:// URL.
     private(set) var wikiIndex: [String: String] = [:]
     /// Every `.md`/`.markdown` file under root, absolute URLs, for search.
@@ -21,8 +43,15 @@ final class WorkspaceModel: ObservableObject {
     /// Called on the main thread after each (re)build assigns the @Published data.
     var onIndexUpdated: (() -> Void)?
 
-    init(documentURL: URL) {
+    /// Monotonic seconds; injectable so freshness tests need no sleeps.
+    private let now: () -> TimeInterval
+    /// Walks started over this model's lifetime (test hook).
+    private(set) var walkCount = 0
+    var isIdle: Bool { !rebuildInFlight && !rebuildPending }
+
+    init(documentURL: URL, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.root = WorkspaceModel.inferRoot(for: documentURL)
+        self.now = now
         rebuild()
     }
 
@@ -119,23 +148,37 @@ final class WorkspaceModel: ObservableObject {
         wikiIndex = [:]
         fileTree = []
         expandedFolders = []
+        lastWalkStart = nil
         rebuild()
     }
 
-    /// Re-enumerate the workspace off-main, then publish on main. Safe to call
-    /// repeatedly (Files tab shown, palette opened, Open Folder). A result whose
-    /// root no longer matches is dropped.
+    /// Rebuild unless a walk is already running or the last one for this root
+    /// started under `freshness` ago. For the Files tab and ⌘P, which would
+    /// otherwise re-walk the whole root on every show; anything that knows the
+    /// tree changed (rename-follow, Open Folder) calls `rebuild()`.
+    func refreshIfStale() {
+        guard isIdle else { return }
+        if let start = lastWalkStart, now() - start < Self.freshness { return }
+        rebuild()
+    }
+
+    /// Re-enumerate the workspace off-main, then publish on main. Always walks
+    /// (coalesced: one in flight plus one pending). A result whose root no
+    /// longer matches is dropped.
     func rebuild() {
         // Coalesce: while a walk is in flight, just note that another is wanted.
         guard !rebuildInFlight else { rebuildPending = true; return }
         rebuildInFlight = true
+        walkCount += 1
         let root = self.root
+        let started = now()
         enumerationQueue.async { [weak self] in
             let r = WorkspaceModel.enumerate(root: root)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.rebuildInFlight = false
                 if self.root.standardizedFileURL == root.standardizedFileURL {
+                    self.lastWalkStart = started
                     self.markdownFiles = r.files
                     self.wikiIndex = r.wikiIndex
                     self.fileTree = r.tree
@@ -149,6 +192,7 @@ final class WorkspaceModel: ObservableObject {
         }
     }
     private var rebuildInFlight = false
+    private var lastWalkStart: TimeInterval?
     private var rebuildPending = false
 
     /// Dependency/build directories that hold no docs worth indexing. (Hidden
@@ -157,12 +201,16 @@ final class WorkspaceModel: ObservableObject {
         "node_modules", "bower_components", ".build", "build", "dist", "DerivedData", ".next",
         "Pods", "Carthage", "target", "vendor", "venv", "__pycache__", "site-packages",
     ]
-    /// Bounds on one walk, so an unexpectedly large root can't stall the index.
+    /// Bounds on one walk: `maxEntries` counts every entry visited (Markdown or
+    /// not, folders included), so a root full of generated files stops early.
     nonisolated static let maxDepth = 12
     nonisolated static let maxFiles = 5000
+    nonisolated static let maxEntries = 200_000
+    /// How long a finished walk is reused by the Files tab and ⌘P.
+    nonisolated static let freshness: TimeInterval = 5
 
     /// Pure walk: every `.md` under `root` (heavy build dirs skipped, bounded by
-    /// `maxDepth`/`maxFiles`), the `stem → markee-doc:// url` index, and the
+    /// `maxDepth`/`maxFiles`/`maxEntries`), the `stem → markee-doc:// url` index, and the
     /// file tree. `nonisolated` so it runs on the enumeration queue and is
     /// unit-testable.
     ///
@@ -171,16 +219,20 @@ final class WorkspaceModel: ObservableObject {
     nonisolated static func enumerate(
         root: URL,
         maxFiles: Int = maxFiles,
+        maxEntries: Int = maxEntries,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> WorkspaceIndex {
         let fm = FileManager.default
         let rootPath = root.standardizedFileURL.path
         let depthLimit = isForbiddenRoot(rootPath, homePath: home.standardizedFileURL.path) ? 1 : maxDepth
         var files: [URL] = []
+        var visited = 0
         var index: [String: String] = [:]
         if let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
                                   options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
             for case let url as URL in en {
+                visited += 1
+                if visited > maxEntries { break }
                 let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                 if isDir {
                     if skippedDirectories.contains(url.lastPathComponent) || en.level >= depthLimit {
@@ -207,14 +259,22 @@ final class WorkspaceModel: ObservableObject {
             index[stem] = "\(DocSchemeHandler.scheme)://doc/\(encodePath(rel))"
         }
         return WorkspaceIndex(files: sorted, wikiIndex: index,
-                              tree: buildTree(root: root, files: sorted))
+                              tree: buildTree(root: root, files: sorted), visited: visited)
     }
 
     /// Build a folder/file tree containing only the directories that lead to a
     /// markdown file. Folders sort before files; both alphabetical. Recurses by
     /// grouping files on their next path component under `dir`.
     nonisolated static func buildTree(root: URL, files: [URL]) -> [FileNode] {
-        childrenOf(dir: root.standardizedFileURL, files: files.map { $0.standardizedFileURL })
+        let dir = root.standardizedFileURL
+        let prefix = dir.path + "/"
+        let entries: [TreeEntry] = files.compactMap { file in
+            let url = file.standardizedFileURL
+            let path = url.path
+            guard path.hasPrefix(prefix) else { return nil }
+            return TreeEntry(url: url, path: path, rest: path.dropFirst(prefix.count))
+        }
+        return childrenOf(dir: dir, entries: entries)
     }
 
     /// Ids of the folder nodes between `root` and `file` (outermost first): the
@@ -258,24 +318,34 @@ final class WorkspaceModel: ObservableObject {
         return rows
     }
 
-    nonisolated private static func childrenOf(dir: URL, files: [URL]) -> [FileNode] {
-        let prefix = dir.path + "/"
-        let under = files.filter { $0.path.hasPrefix(prefix) }
+    /// A file under the directory being grouped: `rest` is its path below
+    /// that directory, a slice of `path` (computed once per file).
+    private struct TreeEntry {
+        let url: URL
+        let path: String
+        let rest: Substring
+    }
+
+    /// One pass per tree level: each file is bucketed by its next path
+    /// component, so a file is visited once per folder above it rather than
+    /// once per sibling folder.
+    nonisolated private static func childrenOf(dir: URL, entries: [TreeEntry]) -> [FileNode] {
         var fileNodes: [FileNode] = []
-        var subdirNames: Set<String> = []
-        for f in under {
-            let rest = String(f.path.dropFirst(prefix.count))
-            if let slash = rest.firstIndex(of: "/") {
-                subdirNames.insert(String(rest[rest.startIndex..<slash]))
+        var subdirs: [Substring: [TreeEntry]] = [:]
+        for e in entries {
+            if let slash = e.rest.firstIndex(of: "/") {
+                let name = e.rest[e.rest.startIndex..<slash]
+                subdirs[name, default: []].append(
+                    TreeEntry(url: e.url, path: e.path, rest: e.rest[e.rest.index(after: slash)...]))
             } else {
-                fileNodes.append(FileNode(id: f.path, name: rest, url: f,
+                fileNodes.append(FileNode(id: e.path, name: String(e.rest), url: e.url,
                                           isDirectory: false, children: []))
             }
         }
-        let dirNodes: [FileNode] = subdirNames.map { name in
-            let sub = dir.appendingPathComponent(name)
-            return FileNode(id: sub.path, name: name, url: sub, isDirectory: true,
-                            children: childrenOf(dir: sub, files: under))
+        let dirNodes: [FileNode] = subdirs.map { name, under in
+            let sub = dir.appendingPathComponent(String(name))
+            return FileNode(id: sub.path, name: String(name), url: sub, isDirectory: true,
+                            children: childrenOf(dir: sub, entries: under))
         }
         let dirs = dirNodes.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         let fs = fileNodes.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -288,6 +358,9 @@ struct WorkspaceIndex {
     let files: [URL]
     let wikiIndex: [String: String]
     let tree: [FileNode]
+    /// Entries the enumerator yielded, Markdown or not: at most `maxEntries`
+    /// processed, plus the one that stopped the walk.
+    let visited: Int
 }
 
 /// One visible row of the flattened file tree.

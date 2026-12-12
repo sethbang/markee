@@ -251,7 +251,7 @@ two Quick Look extensions under `Contents/PlugIns/`.
 
 - Swift loads `markee-app://app/template.html` into the WebView at window open.
 - After `app.js` finishes setup, it posts `{kind: "ready"}` via `webkit.messageHandlers.markee` → Swift flips `templateLoaded` and flushes any queued `render`.
-- Every file change: Swift reads the file, serializes `{source, fileName, docBase, wikiIndex, readOnly}` to JSON (plus `navigated` and `scrollTo` on cross-file navigation), calls `evaluateJavaScript("window.markee.render(<json>);")`.
+- Every file change: Swift reads the file, serializes `{source, fileName, docBase, wikiIndex, readOnly}` to JSON (plus `navigated` and `scrollTo` on cross-file navigation), calls `evaluateJavaScript("window.markee.render(<json>);")`. `wikiIndex` is sent only when it differs from what the page holds (`pageWikiIndex`, reset on every `ready` and failed render); an omitted field means "keep the page's index", and `readOnly` renders never use the cached one.
 - JS posts back `ready`, `outline` (sidebar items), `scrollSection` (active heading), `docStats` (word-count pill), `findResult`, `error` (banner), `copyText` (writes the pasteboard), `taskToggle` (checkbox write-back) and `navigate` (in-window/new-window `.md` navigation), and Quick Edit's `blockEdit` (save request: `start`/`end` source lines, `original`, `replacement`), `editState` (`open`/`dirty`/`focused`), `contextBlock` (label/editable/line of the right-clicked block) and `discardRequest` (Esc on a dirty edit; Swift asks, then cancels or refocuses). The full list lives at the top of `app.js`.
 - Relative URLs in markdown (e.g. `![](pic.png)`) resolve via a `<base href>` that `app.js` injects per render from the payload's `docBase` (`markee-doc://doc/<docDir-relative-to-workspace-root>/`, from `WorkspaceModel.docBase`). Swift's `DocSchemeHandler` is rooted at the workspace root and serves any file beneath it, with path traversal above the root blocked by `resolveSandboxed`.
 
@@ -318,7 +318,10 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `|` alternation — one rule per scheme. The shared template CSP still allows
   `https:` images/media (the app shows them), so in Quick Look this list is
   the only barrier; `QuickLookRemoteBlockTests` renders remote images and
-  media against a loopback listener and asserts no connection is made.
+  media against a loopback listener and asserts no connection is made. The
+  list compiles once per process; a failed compile is dropped, not cached.
+  `compileBlockList`, `blockListCompiles` and `resetRemoteBlockList` are test
+  hooks: production never reassigns `compileBlockList`.
 - **FileWatcher.attach() must not call cancelInternal().** It would clobber the `changeDebounce` that `scheduleReattach()` schedules right before invoking `attach()`. Use `releaseSource()` (just the dispatch source). Caught by `test_atomicRenameFiresCallbackAfterReattach`. Each work item clears its own `changeDebounce`/`reattachItem` slot when it runs, so the test-only `watchedInode`, `hasPendingChange` and `hasPendingReattach` (combined as `isSettled(on:)` in `FileWatcherTestSupport.swift`) tell tests when a save's event burst is over.
 - **Task and heading source lines come from markdown-it's token maps**, stamped
   as `data-line` by `sourceLinePlugin` in `render-core.js` with
@@ -411,7 +414,13 @@ two Quick Look extensions under `Contents/PlugIns/`.
   drift bail raises it and resets just the clicked box; `index-ready` is
   skipped), and
   `quickEdit` is cleared BEFORE the write so the watcher event for our own save
-  is an ordinary re-render. Writes go through `writeBack`, keeping the symlink
+  takes the normal path (not the paused one), where `skipIfUnchanged` drops it
+  because `loadFromDisk("quick-edit")` already rendered those inputs.
+  Watcher (`fs-change`) renders are skipped when `RenderInputs` (source,
+  fileName, docBase, wikiIndex) equal `lastRendered`, so anything that changes
+  the page without a render (a task toggle `.ok`, the `error` banner, `ready`,
+  a failed render) must reset `lastRendered = nil`, or an outside revert to
+  the last rendered bytes leaves the page stale. Writes go through `writeBack`, keeping the symlink
   target, encoding/BOM, metadata and per-line `\r`; `BlockEdit`'s doc comment pins which `\r`
   each new line gets. A source with a lone `\r` is never editable (markdown-it
   counts it as a line break, `split("\n")` doesn't); task toggles refuse such
@@ -425,7 +434,8 @@ two Quick Look extensions under `Contents/PlugIns/`.
   retried; a `.failed` write restores `quickEdit` so the retry is accepted.
   Own writes set `lastSelfWrite`; `consumeSelfWrite` matches the watcher's
   next event against those bytes once (cleared on navigation), so only outside
-  changes count as re-renders watched or raise the disk-changed notice. A clean
+  changes count as re-renders watched or raise the disk-changed notice; a
+  touch or a byte-identical rewrite neither renders nor counts. A clean
   edit is closed inside `confirmDiscardQuickEdit` so the page's closing
   `editState` doesn't render twice. Every path that replaces the page resets
   `quickEdit` (its text is gone): `reloadTemplateAndRerender` (a WebContent
@@ -441,8 +451,10 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `didSet` drives `SuddenTerminationGuard` from `needsDiscardConfirmation`, so
   every assignment toggles the process-wide sudden-termination count; that
   hold is what keeps Info.plist's `NSSupportsSuddenTermination` safe.
-  `onJSCall`, `jsResult`, `writeFile`, `appBundleURL`, `discardPrompt`,
-  `onAnnounce`, `findPasteboard`, `renameFollowDelay`, `renameFileSystem`, `onWatcherChange` and the `suddenTermination:` init parameter are test hooks, and `watcher` is `private(set)` only so tests can read it.
+  `onJSCall`, `jsResult`, `jsError`, `writeFile`, `appBundleURL`, `discardPrompt`,
+  `onAnnounce`, `findPasteboard`, `renameFollowDelay`, `renameFileSystem`, `onWatcherChange` and the `suddenTermination:` and `workspaceClock:` init parameters are test hooks, `openSearchPalette` is non-private only for tests, and `watcher` is `private(set)` only so tests can read it.
+  `WorkspaceModel`'s `walkCount`, `displayedRowsBuilds` and its `now:` init parameter are
+  test hooks too.
 - **Renaming the app means updating four things in lockstep**: bundle id (`com.markee.preview`), URL schemes (`markee-app`, `markee-doc`), JS global (`window.markee`), and the `webkit.messageHandlers` name (`markee`).
 - **The custom titlebar relies on `WindowAccessor` flipping `titlebarAppearsTransparent` / `titleVisibility` / `.fullSizeContentView` on the host `NSWindow`.** SwiftUI's `.toolbar` modifier reintroduces a toolbar area — don't add it back. The traffic-light gutter in `MarkeeTitlebar` is reserved by `leftGutter: 78` and mirrored on the right; the centered filename's symmetric inset (`titleInset`) is derived from the gutter plus the toggle and chevron widths, so adding a titlebar control means adding its width there. The filename truncates (middle) rather than drawing under the controls.
 - **`pickActiveHeading` (util.js) and the IntersectionObserver (app.js) are paired.** The observer uses `rootMargin: "0px 0px -80% 0px"` to fire when a heading enters the top 20% of the viewport; the helper picks the last heading whose top is ≤ 20% of viewport height. If you change one, change the other to match.
