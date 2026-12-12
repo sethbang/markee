@@ -314,6 +314,141 @@ final class QuickEditWatcherTests: XCTestCase {
         withExtendedLifetime(controller) {}
     }
 
+    private func countRenders(_ controller: PreviewController) -> () -> Int {
+        var count = 0
+        controller.onJSCall = { fn, _ in if fn == "render" { count += 1 } }
+        return { count }
+    }
+
+    func test_quickEditSaveRendersOnce() async throws {
+        let (controller, file) = try await makeController("a\n\nb\n")
+        send(controller, ["kind": "ready"])
+        let renders = countRenders(controller)
+        send(controller, ["kind": "editState", "open": true, "dirty": true, "focused": true])
+
+        let saved = await watcherEvents(controller) {
+            send(controller, ["kind": "blockEdit", "start": 2, "end": 3, "original": "b", "replacement": "c"])
+        }
+
+        XCTAssertEqual(saved, [true])
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "a\n\nc\n")
+        XCTAssertEqual(renders(), 1, "the save and its own watcher event render once between them")
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_attributeOnlyChangeDoesNotRerender() async throws {
+        let (controller, file) = try await makeController("a\n")
+        send(controller, ["kind": "ready"])
+        let renders = countRenders(controller)
+        let before = rerenders
+
+        try await watcherEvents(controller) {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000)],
+                                                  ofItemAtPath: file.path)
+        }
+
+        XCTAssertEqual(renders(), 0, "a touch leaves the bytes the page shows")
+        XCTAssertEqual(rerenders, before, "and is no re-render watched")
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_identicalRewriteDoesNotRerender() async throws {
+        let (controller, file) = try await makeController("a\n")
+        send(controller, ["kind": "ready"])
+        let renders = countRenders(controller)
+
+        try await watcherEvents(controller) {
+            try Data("a\n".utf8).write(to: file, options: .atomic)
+        }
+        XCTAssertEqual(renders(), 0)
+
+        try await watcherEvents(controller) {
+            try Data("b\n".utf8).write(to: file, options: .atomic)
+        }
+        XCTAssertEqual(renders(), 1, "a real change still renders")
+        withExtendedLifetime(controller) {}
+    }
+
+    /// The click already flipped the box in the page, so a refusal must
+    /// rebuild it from disk even though the bytes match the last render.
+    func test_refusedTaskToggleRerendersUnchangedBytes() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n")
+        send(controller, ["kind": "ready"])
+        try await watcherEvents(controller) {
+            try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: file.path)
+        }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path) }
+        let renders = countRenders(controller)
+
+        send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "- [ ] a\n")
+        XCTAssertEqual(renders(), 1)
+        withExtendedLifetime(controller) {}
+    }
+
+    /// The click flipped the box in the page, so an outside revert to the
+    /// last rendered bytes must still render to snap it back.
+    func test_outsideRevertRightAfterOwnToggleRerenders() async throws {
+        let (controller, file) = try await makeController("- [ ] a\n")
+        send(controller, ["kind": "ready"])
+        var rendered: [String] = []
+        controller.onJSCall = { fn, args in
+            if fn == "render", let source = (args.first as? [String: Any])?["source"] as? String {
+                rendered.append(source)
+            }
+        }
+
+        try await watcherEvents(controller) {
+            send(controller, ["kind": "taskToggle", "line": 0, "checked": true])
+            try Data("- [ ] a\n".utf8).write(to: file, options: .atomic)
+        }
+
+        XCTAssertEqual(rendered.last, "- [ ] a\n")
+        withExtendedLifetime(controller) {}
+    }
+
+    /// The page's error banner replaced what it showed, so the next load
+    /// must render even when the bytes are unchanged.
+    func test_unchangedBytesRerenderAfterPageError() async throws {
+        let (controller, file) = try await makeController("a\n")
+        send(controller, ["kind": "ready"])
+        send(controller, ["kind": "error", "message": "boom"])
+        let renders = countRenders(controller)
+
+        try await watcherEvents(controller) {
+            try Data("a\n".utf8).write(to: file, options: .atomic)
+        }
+
+        XCTAssertEqual(renders(), 1)
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_manualReloadRerendersUnchangedBytes() async throws {
+        let (controller, _) = try await makeController("a\n")
+        send(controller, ["kind": "ready"])
+        let renders = countRenders(controller)
+        controller.reload()
+        XCTAssertEqual(renders(), 1)
+        withExtendedLifetime(controller) {}
+    }
+
+    /// A template reload (crash recovery) gets a blank page, so its render
+    /// can't be skipped as a repeat of the old page's last one.
+    func test_freshTemplateRendersUnchangedBytes() async throws {
+        let (controller, file) = try await makeController("a\n")
+        send(controller, ["kind": "ready"])
+        let renders = countRenders(controller)
+        send(controller, ["kind": "ready"])
+        XCTAssertEqual(renders(), 1)
+
+        try await watcherEvents(controller) {
+            try Data("a\n".utf8).write(to: file, options: .atomic)
+        }
+        XCTAssertEqual(renders(), 1)
+        withExtendedLifetime(controller) {}
+    }
+
     /// A write Markee made in one document can't excuse an outside change to
     /// the next one from the "re-renders watched" count.
     func test_navigateForgetsTheLastSelfWrite() async throws {
@@ -332,6 +467,137 @@ final class QuickEditWatcherTests: XCTestCase {
 
         XCTAssertEqual(own, [false])
         XCTAssertEqual(rerenders, before + 1)
+        withExtendedLifetime(controller) {}
+    }
+
+    // MARK: - Wiki index payload
+
+    private func wikiPayloads(_ controller: PreviewController) -> () -> [[String: String]?] {
+        var payloads: [[String: String]?] = []
+        controller.onJSCall = { fn, args in
+            guard fn == "render", let payload = args.first as? [String: Any] else { return }
+            payloads.append(payload.keys.contains("wikiIndex")
+                ? (payload["wikiIndex"] as? [String: String] ?? [:]) : nil)
+        }
+        return { payloads }
+    }
+
+    /// A workspace (a `.git` root) with `doc.md` and `other.md`, the page
+    /// ready and the index-ready render landed.
+    private struct IndexedController {
+        let controller: PreviewController
+        let file: URL
+        let payloads: () -> [[String: String]?]
+    }
+
+    private func makeIndexedController() async throws -> IndexedController {
+        try FileManager.default.createDirectory(at: tempDir.appendingPathComponent(".git"),
+                                                withIntermediateDirectories: true)
+        try Data("# Other\n".utf8).write(to: tempDir.appendingPathComponent("other.md"))
+        let (controller, file) = try await makeController("See [[other]].\n")
+        let payloads = wikiPayloads(controller)
+        send(controller, ["kind": "ready"])
+        let indexed = await poll { payloads().last??["other"] != nil }
+        XCTAssertTrue(indexed, "the page never received the populated index")
+        return IndexedController(controller: controller, file: file, payloads: payloads)
+    }
+
+    func test_unchangedWikiIndexIsNotResentOnEveryRender() async throws {
+        let indexed = try await makeIndexedController()
+        let controller = indexed.controller
+        let file = indexed.file
+        let payloads = indexed.payloads
+        let baseline = payloads().count
+
+        for n in 1...3 {
+            try await watcherEvents(controller) {
+                try Data("See [[other]] \(n).\n".utf8).write(to: file, options: .atomic)
+            }
+        }
+
+        let later = Array(payloads().dropFirst(baseline))
+        XCTAssertEqual(later.count, 3, "each outside save still renders")
+        XCTAssertEqual(later.compactMap { $0 }.count, 0, "the unchanged index is not encoded again")
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_freshPageAlwaysGetsTheFullWikiIndex() async throws {
+        let indexed = try await makeIndexedController()
+        let controller = indexed.controller
+        let payloads = indexed.payloads
+        let index = controller.workspace.wikiIndex
+
+        send(controller, ["kind": "ready"])   // reloaded behind our back
+        XCTAssertEqual(payloads().last ?? nil, index)
+
+        controller.webViewWebContentProcessDidTerminate(controller.webView)
+        send(controller, ["kind": "ready"])
+        XCTAssertEqual(payloads().last ?? nil, index, "crash recovery's fresh page")
+        withExtendedLifetime(controller) {}
+    }
+
+    /// A failed render may have left the page without the index it was sent,
+    /// so the next render carries it again.
+    func test_failedRenderResendsTheWikiIndex() async throws {
+        let indexed = try await makeIndexedController()
+        let controller = indexed.controller
+        let file = indexed.file
+        let payloads = indexed.payloads
+        let index = controller.workspace.wikiIndex
+        var failNext = true
+        controller.jsError = { fn in
+            guard fn == "render", failNext else { return nil }
+            failNext = false
+            return URLError(.unknown)
+        }
+
+        try await watcherEvents(controller) {
+            try Data("See [[other]] 1.\n".utf8).write(to: file, options: .atomic)
+        }
+        XCTAssertFalse(failNext, "the render failed")
+        try await watcherEvents(controller) {
+            try Data("See [[other]] 2.\n".utf8).write(to: file, options: .atomic)
+        }
+
+        XCTAssertEqual(payloads().last ?? nil, index)
+        withExtendedLifetime(controller) {}
+    }
+
+    /// A failed render may have left the old page up, so the same inputs
+    /// render again rather than being skipped as already shown.
+    func test_failedRenderIsNotSkippedAsUnchanged() async throws {
+        let (controller, file) = try await makeController("a\n")
+        send(controller, ["kind": "ready"])
+        controller.jsError = { $0 == "render" ? URLError(.unknown) : nil }
+        try await watcherEvents(controller) {
+            try Data("b\n".utf8).write(to: file, options: .atomic)
+        }
+        controller.jsError = nil
+        let renders = countRenders(controller)
+
+        try await watcherEvents(controller) {
+            try Data("b\n".utf8).write(to: file, options: .atomic)
+        }
+
+        XCTAssertEqual(renders(), 1)
+        withExtendedLifetime(controller) {}
+    }
+
+    func test_changedWikiIndexRidesTheNextRender() async throws {
+        let indexed = try await makeIndexedController()
+        let controller = indexed.controller
+        let file = indexed.file
+        let payloads = indexed.payloads
+        try Data("# Third\n".utf8).write(to: tempDir.appendingPathComponent("third.md"))
+        controller.workspace.rebuild()
+        let rebuilt = await poll { controller.workspace.wikiIndex["third"] != nil }
+        XCTAssertTrue(rebuilt)
+
+        try await watcherEvents(controller) {
+            try Data("changed\n".utf8).write(to: file, options: .atomic)
+        }
+
+        XCTAssertEqual(payloads().last ?? nil, controller.workspace.wikiIndex)
         withExtendedLifetime(controller) {}
     }
 }

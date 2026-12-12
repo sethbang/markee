@@ -155,7 +155,8 @@ private struct OutlineSidebar: View {
             if controller.sidebarMode == .outline {
                 outlineContent
             } else {
-                FileTreeView(controller: controller)
+                FileTreeView(controller: controller, fileURL: controller.fileURL)
+                    .equatable()
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -196,13 +197,22 @@ private struct OutlineSidebar: View {
     }
 }
 
-private struct FileTreeView: View {
-    @ObservedObject var controller: PreviewController
+/// Observes only the workspace; the open file arrives as a value, so the
+/// controller's unrelated updates (scroll spy, doc stats, find) don't
+/// re-run this body.
+private struct FileTreeView: View, Equatable {
+    let controller: PreviewController
+    let fileURL: URL
     @ObservedObject var workspace: WorkspaceModel
 
-    init(controller: PreviewController) {
+    init(controller: PreviewController, fileURL: URL) {
         self.controller = controller
+        self.fileURL = fileURL
         self.workspace = controller.workspace
+    }
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.controller === b.controller && a.fileURL == b.fileURL
     }
 
     var body: some View {
@@ -213,11 +223,11 @@ private struct FileTreeView: View {
                         .foregroundStyle(.tertiary).font(.system(size: 12))
                         .padding(.horizontal, 16).padding(.top, 4)
                 } else {
-                    let currentPath = controller.fileURL.standardizedFileURL.path
-                    ForEach(WorkspaceModel.visibleRows(workspace.fileTree, expanded: workspace.expandedFolders)) { item in
+                    let currentPath = fileURL.standardizedFileURL.path
+                    ForEach(workspace.displayedRows) { item in
                         FileTreeRow(node: item.node, depth: item.depth,
                                     isExpanded: workspace.expandedFolders.contains(item.id),
-                                    isCurrent: !item.node.isDirectory && item.node.url.path == currentPath,
+                                    isCurrent: !item.node.isDirectory && item.node.id == currentPath,
                                     canBeRoot: item.node.isDirectory && controller.canSetWorkspaceRoot(item.node.url),
                                     controller: controller, workspace: workspace)
                             .equatable()
@@ -229,7 +239,7 @@ private struct FileTreeView: View {
         // Empty space below the rows; each row carries its own copy of the menu.
         .contextMenu { FileTreeMenu(folder: nil, canBeRoot: false, controller: controller) }
         .onAppear(perform: revealCurrentFile)
-        .onChange(of: controller.fileURL) { _ in revealCurrentFile() }
+        .onChange(of: fileURL) { _ in revealCurrentFile() }
         .onChange(of: workspace.root) { _ in revealCurrentFile() }
         // An inset, not an overlay: the last row must scroll clear of the bar.
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -246,16 +256,12 @@ private struct FileTreeView: View {
         }
     }
 
-    /// Adds (never removes) the open file's folders, so navigating keeps any
-    /// folders the user opened.
-    private func revealCurrentFile() {
-        workspace.expandedFolders.formUnion(WorkspaceModel.folderIDsRevealing(controller.fileURL, root: workspace.root))
-    }
+    private func revealCurrentFile() { workspace.reveal(fileURL) }
 }
 
 /// One flat row. Takes plain values rather than observing the controller, and
 /// is Equatable on them, so SwiftUI skips the bodies of rows a change leaves
-/// untouched (the parent still recomputes the cheap flat row list).
+/// untouched.
 private struct FileTreeRow: View, Equatable {
     let node: FileNode
     let depth: Int

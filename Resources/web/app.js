@@ -1,6 +1,6 @@
 // Markee renderer — runs inside WKWebView.
 // Receives render({source, fileName, docBase, readOnly, wikiIndex, navigated, scrollTo})
-// from Swift. Posts back (kind) ready/outline/error/findResult/scrollSection/
+// from Swift; wikiIndex only when it changed (omitted = keep the page's last one). Posts back (kind) ready/outline/error/findResult/scrollSection/
 // docStats/copyText/taskToggle/navigate via webkit.messageHandlers.markee;
 // quick-edit.js adds blockEdit/editState/contextBlock/discardRequest.
 
@@ -43,6 +43,7 @@
 
     let isReadOnly = false;        // set per-render; gates navigation + chrome
     let currentFileName = "";      // set per-render; the export's <title>
+    let wikiIndex = {};            // the last index Swift sent; omitted from unchanged renders
 
     const scrollBehavior = () => window.markeeUtil.scrollBehavior((q) => window.matchMedia(q));
 
@@ -269,6 +270,13 @@
     // Returns true once the document is in the DOM, false if it couldn't be
     // rendered (Quick Look then falls back to the system preview/icon).
     function render(payload) {
+        // Before any early return: Swift counts the index as delivered once
+        // this call returns, so it must be stored even if the render fails.
+        const sentIndex = Object.prototype.hasOwnProperty.call(payload, "wikiIndex")
+            ? (payload.wikiIndex && typeof payload.wikiIndex === "object" ? payload.wikiIndex : {})
+            : null;
+        if (!payload.readOnly && sentIndex) wikiIndex = sentIndex;
+        const renderIndex = payload.readOnly ? (sentIndex || {}) : wikiIndex;
         const article = document.getElementById("content");
         if (!article) return false;
         stopSettling();
@@ -317,7 +325,7 @@
         let html;
         const stampKey = newStampKey();
         try {
-            const env = { wikiIndex: payload.wikiIndex || {}, lineOffset: frontMatterLines, stampKey: stampKey };
+            const env = { wikiIndex: renderIndex, lineOffset: frontMatterLines, stampKey: stampKey };
             tokens = md.parse(src, env);
             html = md.renderer.render(tokens, md.options, env);
         } catch (err) {

@@ -23,6 +23,44 @@ final class WebRendererTests: XCTestCase {
         _ = try await WebRenderer.remoteBlockList()
     }
 
+    /// The rules are constant, so Quick Look compiles them once per process,
+    /// not once per preview/thumbnail request.
+    func test_secondLoadTemplateReusesCompiledBlockList() async throws {
+        try await WebRenderer(docRoot: URL(fileURLWithPath: "/tmp")).loadTemplate()
+        let before = WebRenderer.blockListCompiles
+        try await WebRenderer(docRoot: URL(fileURLWithPath: "/tmp")).loadTemplate()
+        try await WebRenderer(docRoot: URL(fileURLWithPath: "/tmp")).loadTemplate()
+        XCTAssertEqual(WebRenderer.blockListCompiles, before)
+    }
+
+    func test_concurrentBlockListRequestsShareOneCompile() async throws {
+        WebRenderer.resetRemoteBlockList()
+        let before = WebRenderer.blockListCompiles
+        async let first = WebRenderer.remoteBlockList()
+        async let second = WebRenderer.remoteBlockList()
+        _ = try await (first, second)
+        XCTAssertEqual(WebRenderer.blockListCompiles, before + 1)
+    }
+
+    /// Fails closed, and the failure isn't cached: the next request compiles.
+    func test_failedBlockListCompileFailsLoadAndIsRetried() async throws {
+        defer { WebRenderer.resetRemoteBlockList() }
+        WebRenderer.resetRemoteBlockList()
+        WebRenderer.compileBlockList = { throw URLError(.cannotLoadFromNetwork) }
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: "/tmp"))
+        do {
+            try await renderer.loadTemplate()
+            XCTFail("expected loadTemplate to fail closed")
+        } catch {}
+        XCTAssertNil(renderer.webView.url)
+
+        // Only the compile is restored: the cache is left as the failure left it.
+        WebRenderer.compileBlockList = WebRenderer.compileRemoteBlockList
+        let before = WebRenderer.blockListCompiles
+        try await WebRenderer(docRoot: URL(fileURLWithPath: "/tmp")).loadTemplate()
+        XCTAssertEqual(WebRenderer.blockListCompiles, before + 1)
+    }
+
     func test_loadTemplateDoesNotCrash() async throws {
         let renderer = WebRenderer(docRoot: URL(fileURLWithPath: "/tmp"))
         try await renderer.loadTemplate()
@@ -263,6 +301,47 @@ final class WebRendererTests: XCTestCase {
             window.markee.render({source: src, fileName: 'm.md', docBase: 'markee-doc://doc/', readOnly: false});
             return \(probe);
             """, arguments: ["src": source], contentWorld: .page)
+    }
+
+    /// Swift sends the wiki index only when it changed since the page last
+    /// received one: an omitted field keeps the page's index, an empty one
+    /// replaces it, and a read-only render never uses the cached index.
+    func test_omittedWikiIndexKeepsThePagesIndex() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+
+        func link(_ extra: [String: Any]) async throws -> String? {
+            var payload: [String: Any] = ["source": "[[Note]]", "fileName": "a.md",
+                                          "docBase": "markee-doc://doc/", "readOnly": false]
+            payload.merge(extra) { _, new in new }
+            return try await renderer.webView.callAsyncJavaScript("""
+                window.markee.render(payload);
+                const a = document.querySelector('#content a.markee-wikilink');
+                return a ? a.getAttribute('href') : null;
+                """, arguments: ["payload": payload], contentWorld: .page) as? String
+        }
+        let url = "markee-doc://doc/Note.md"
+        let index = ["note": url]
+
+        let first = try await link(["wikiIndex": index])
+        let omitted = try await link([:])
+        let readOnly = try await link(["readOnly": true])
+        let afterReadOnly = try await link([:])
+        let emptied = try await link(["wikiIndex": [String: String]()])
+        let afterEmpty = try await link([:])
+        XCTAssertEqual(first, url)
+        XCTAssertEqual(omitted, url, "omitted: the page keeps its index")
+        XCTAssertNil(readOnly, "read-only never uses the cached index")
+        XCTAssertEqual(afterReadOnly, url, "a read-only render leaves the cache alone")
+        XCTAssertNil(emptied, "an empty index replaces it")
+        XCTAssertNil(afterEmpty)
     }
 
     private func jsDouble(_ renderer: WebRenderer, _ script: String) async throws -> Double {

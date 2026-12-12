@@ -57,7 +57,44 @@ public final class WebRenderer: NSObject, WKScriptMessageHandler, WKNavigationDe
          {"trigger": {"url-filter": "^ftp://"}, "action": {"type": "block"}}]
         """
 
+    /// Test hooks: how many times the rule list has been compiled, and the
+    /// compile itself (so a test can make it fail). Production never
+    /// reassigns `compileBlockList`: it is the fail-closed barrier's compile.
+    static private(set) var blockListCompiles = 0
+    static var compileBlockList: @MainActor () async throws -> WKContentRuleList = compileRemoteBlockList
+
+    /// One compile per process, shared by concurrent requests (Finder asks for
+    /// many thumbnails at once). A failed compile is dropped, not cached, so
+    /// the next request retries and this one still fails closed.
+    private static var blockList: Task<WKContentRuleList, Error>?
+
     static func remoteBlockList() async throws -> WKContentRuleList {
+        let task: Task<WKContentRuleList, Error>
+        if let pending = blockList {
+            task = pending
+        } else {
+            let compile = compileBlockList
+            blockListCompiles += 1
+            task = Task { @MainActor in try await compile() }
+            blockList = task
+        }
+        do {
+            return try await task.value
+        } catch {
+            if blockList == task { blockList = nil }
+            throw error
+        }
+    }
+
+    /// Test hook: drops the cached list and restores the real compile.
+    static func resetRemoteBlockList() {
+        blockList = nil
+        compileBlockList = compileRemoteBlockList
+    }
+
+    /// The real compile; internal so a test can restore it without clearing
+    /// the cache.
+    static func compileRemoteBlockList() async throws -> WKContentRuleList {
         guard let store = WKContentRuleListStore.default(),
               let list = try await store.compileContentRuleList(
                   forIdentifier: "markee-block-remote", encodedContentRuleList: blockRemoteRules)

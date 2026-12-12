@@ -4,7 +4,25 @@ import MarkeeKit
 /// Full-text workspace search. `rank` is pure and tested; `search` reads files
 /// off the main actor and applies it.
 enum WorkspaceSearch {
-    struct Candidate { let url: URL; let name: String; let body: String }
+    struct Candidate {
+        let url: URL
+        let name: String
+        let body: String
+        /// `body` split on "\n", for the snippet; slices share its storage.
+        let lines: [Substring]
+        /// `body` lowercased once and split the same way. Lowercasing maps
+        /// scalar by scalar and never touches "\n", so these line up one to
+        /// one with `lines`.
+        let foldedLines: [Substring]
+
+        init(url: URL, name: String, body: String) {
+            self.url = url
+            self.name = name
+            self.body = body
+            lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+            foldedLines = body.lowercased().split(separator: "\n", omittingEmptySubsequences: false)
+        }
+    }
     struct Result: Identifiable, Hashable {
         var id: URL { url }
         let url: URL
@@ -22,13 +40,12 @@ enum WorkspaceSearch {
         var out: [Result] = []
         for c in candidates {
             let nameHit = (c.name as NSString).deletingPathExtension.lowercased().contains(q)
-            let bodyLines = c.body.split(separator: "\n", omittingEmptySubsequences: false)
-            var bodyHitLine: Substring? = nil
-            for line in bodyLines where line.lowercased().contains(q) { bodyHitLine = line; break }
-            guard nameHit || bodyHitLine != nil else { continue }
-            let score = (nameHit ? 100 : 0) + (bodyHitLine != nil ? 10 : 0)
-            let snippet = bodyHitLine.map { String($0).trimmingCharacters(in: .whitespaces) }
-                ?? c.name
+            let hitIndex = c.foldedLines.firstIndex { $0.contains(q) }
+            guard nameHit || hitIndex != nil else { continue }
+            let score = (nameHit ? 100 : 0) + (hitIndex != nil ? 10 : 0)
+            let snippet = hitIndex.map { i in
+                (i < c.lines.count ? String(c.lines[i]) : "").trimmingCharacters(in: .whitespaces)
+            } ?? c.name
             out.append(Result(url: c.url, name: c.name,
                               snippet: String(snippet.prefix(140)), score: score))
         }
@@ -49,38 +66,115 @@ enum WorkspaceSearch {
     /// beyond that a workspace is too large for read-everything search.
     static let maxFilesRead = 2000
 
-    /// Read up to `maxFilesRead` files and rank against `query`. Bodies are
-    /// cached by modification date, so typing doesn't re-read the workspace on
-    /// every keystroke.
-    static func search(query: String, files: [URL], limit: Int = 50) -> [Result] {
-        let candidates: [Candidate] = files.prefix(maxFilesRead).compactMap { url in
-            guard let body = bodyCache.body(for: url) else { return nil }
-            return Candidate(url: url, name: url.lastPathComponent, body: body)
-        }
+    /// Read up to `maxFilesRead` files and rank against `query`. Read and
+    /// case-folded files are cached by modification date and size, so typing
+    /// doesn't re-read or re-lowercase the workspace on every keystroke.
+    static func search(query: String, files: [URL], limit: Int = 50,
+                       cache: BodyCache = sharedCache) -> [Result] {
+        let candidates = files.prefix(maxFilesRead).compactMap { cache.candidate(for: $0) }
         return rank(query: query, candidates: candidates, limit: limit)
     }
 
-    private static let bodyCache = BodyCache()
+    typealias BodyCache = WorkspaceBodyCache
+    static let sharedCache = BodyCache()
 }
 
-/// File bodies keyed by URL, invalidated by content-modification date.
-private final class BodyCache: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [URL: (modified: Date, body: String)] = [:]
+/// Case-folded file bodies keyed by URL, invalidated by modification date
+/// and size, and bounded by an LRU byte budget shared by every window.
+final class WorkspaceBodyCache: @unchecked Sendable {
+    private struct Version: Equatable { let modified: Date; let size: Int }
+    private final class Entry {
+        let url: URL
+        let version: Version
+        let candidate: WorkspaceSearch.Candidate
+        let cost: Int
+        var newer: Entry?
+        weak var older: Entry?
+        init(url: URL, version: Version, candidate: WorkspaceSearch.Candidate, cost: Int) {
+            self.url = url; self.version = version; self.candidate = candidate; self.cost = cost
+        }
+    }
 
-    func body(for url: URL) -> String? {
+    private let byteBudget: Int
+    private let lock = NSLock()
+    private var entries: [URL: Entry] = [:]
+    private var oldest: Entry?
+    private weak var newest: Entry?
+    private var bytes = 0
+    private var folds = 0
+
+    init(byteBudget: Int = 64 << 20) { self.byteBudget = byteBudget }
+
+    /// How many file versions have been read and case-folded.
+    var foldCount: Int { lock.lock(); defer { lock.unlock() }; return folds }
+    var cachedBytes: Int { lock.lock(); defer { lock.unlock() }; return bytes }
+    /// Least recently used first.
+    var cachedURLs: [URL] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [URL] = []
+        var e = oldest
+        while let cur = e { out.append(cur.url); e = cur.newer }
+        return out
+    }
+
+    func candidate(for url: URL) -> WorkspaceSearch.Candidate? {
         // FileManager, not URL.resourceValues: the latter caches on the URL
-        // instance, and the same URLs are reused across queries.
-        let modified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate]
-            as? Date ?? .distantPast
+        // instance, and the same URLs are reused across queries. Resolved
+        // first: attributesOfItem describes a symlink itself, whose date and
+        // size don't change when the file it points at is edited.
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+        let version = Version(modified: attrs?[.modificationDate] as? Date ?? .distantPast,
+                              size: (attrs?[.size] as? NSNumber)?.intValue ?? -1)
         lock.lock()
-        let cached = entries[url]
+        if let hit = entries[url] {
+            if hit.version == version {
+                touch(hit)
+                lock.unlock()
+                return hit.candidate
+            }
+            remove(hit)
+        }
         lock.unlock()
-        if let cached, cached.modified == modified { return cached.body }
-        guard let body = try? readFileWithFallback(at: url) else { return nil }
+        guard attrs != nil, let body = try? readFileWithFallback(at: url) else { return nil }
+        let candidate = WorkspaceSearch.Candidate(url: url, name: url.lastPathComponent, body: body)
+        let cost = body.utf8.count * 2
+            + (candidate.lines.count + candidate.foldedLines.count) * MemoryLayout<Substring>.stride
         lock.lock()
-        entries[url] = (modified, body)
-        lock.unlock()
-        return body
+        defer { lock.unlock() }
+        folds += 1
+        if let raced = entries[url] { remove(raced) }
+        guard cost <= byteBudget else { return candidate }
+        let entry = Entry(url: url, version: version, candidate: candidate, cost: cost)
+        entries[url] = entry
+        append(entry)
+        bytes += cost
+        while bytes > byteBudget, let victim = oldest { remove(victim) }
+        return candidate
+    }
+
+    private func append(_ e: Entry) {
+        e.older = newest
+        e.newer = nil
+        if let n = newest { n.newer = e } else { oldest = e }
+        newest = e
+    }
+
+    private func unlink(_ e: Entry) {
+        if let o = e.older { o.newer = e.newer } else { oldest = e.newer }
+        if let n = e.newer { n.older = e.older } else { newest = e.older }
+        e.newer = nil
+        e.older = nil
+    }
+
+    private func touch(_ e: Entry) {
+        guard newest !== e else { return }
+        unlink(e)
+        append(e)
+    }
+
+    private func remove(_ e: Entry) {
+        unlink(e)
+        entries[e.url] = nil
+        bytes -= e.cost
     }
 }

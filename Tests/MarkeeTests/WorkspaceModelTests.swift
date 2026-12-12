@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Markee
 
@@ -142,6 +143,113 @@ final class WorkspaceModelTests: XCTestCase {
         XCTAssertEqual(Set(all.map(\.id)).count, all.count)
     }
 
+    /// The sidebar body re-runs on unrelated updates; the flat row list is
+    /// rebuilt only when the tree or the expanded set actually changes.
+    @MainActor
+    func test_displayedRowsAreCachedUntilTreeOrExpansionChanges() throws {
+        let doc = try touch("a/b/x.md")
+        _ = try touch("a/y.md")
+        _ = try touch("top.md")
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        let model = WorkspaceModel(documentURL: doc)
+        let deadline = Date().addingTimeInterval(20)
+        while (!model.isIdle || model.fileTree.isEmpty) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertFalse(model.fileTree.isEmpty, "workspace walk never finished")
+
+        let builds = model.displayedRowsBuilds
+        XCTAssertEqual(model.displayedRows.map(\.node.name), ["a", "top.md"])
+        _ = model.displayedRows
+        _ = model.displayedRows
+        XCTAssertEqual(model.displayedRowsBuilds, builds + 1)
+
+        model.expandedFolders = model.expandedFolders
+        _ = model.displayedRows
+        XCTAssertEqual(model.displayedRowsBuilds, builds + 1, "an unchanged expansion set must not rebuild")
+
+        let a = model.fileTree[0].id
+        model.expandedFolders.insert(a)
+        XCTAssertEqual(model.displayedRows.map(\.node.name), ["a", "b", "y.md", "top.md"])
+        XCTAssertEqual(model.displayedRows.map(\.depth), [0, 1, 1, 0])
+        XCTAssertEqual(model.displayedRowsBuilds, builds + 2)
+
+        model.setRoot(tmp)
+        XCTAssertTrue(model.displayedRows.isEmpty)
+        XCTAssertEqual(model.displayedRowsBuilds, builds + 3)
+    }
+
+    /// Every publish re-runs the file tree's body, so revealing a file whose
+    /// folders are already open publishes nothing.
+    @MainActor
+    func test_revealPublishesOnlyWhenItOpensAFolder() throws {
+        let doc = try touch("a/b/x.md")
+        _ = try touch("top.md")
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        let model = WorkspaceModel(documentURL: doc)
+        let deadline = Date().addingTimeInterval(20)
+        while (!model.isIdle || model.fileTree.isEmpty) && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertFalse(model.fileTree.isEmpty, "workspace walk never finished")
+        var publishes = 0
+        let sink = model.objectWillChange.sink { publishes += 1 }
+        defer { sink.cancel() }
+        let file = model.root.appendingPathComponent("a/b/x.md")
+
+        model.reveal(file)
+        XCTAssertEqual(publishes, 1)
+        XCTAssertEqual(model.expandedFolders, Set(WorkspaceModel.folderIDsRevealing(file, root: model.root)))
+        model.reveal(file)
+        model.reveal(model.root.appendingPathComponent("top.md"))
+        XCTAssertEqual(publishes, 1, "nothing new to open")
+
+        model.expandedFolders = []
+        model.expandedFolders.insert(model.root.appendingPathComponent("a").path)
+        let before = publishes
+        model.reveal(file)
+        XCTAssertEqual(publishes, before + 1, "keeps a and adds a/b")
+        XCTAssertEqual(model.expandedFolders.count, 2)
+    }
+
+    /// `buildTree` groups in one pass per level; it must build exactly the
+    /// tree the filter-per-folder version did.
+    func test_buildTreeMatchesFilterPerFolderReference() {
+        let root = URL(fileURLWithPath: "/w")
+        let rels = ["top.md", "B.md", "a.md", "docs/x.md", "docs/api/ref.md", "docs/api/v2/deep.md",
+                    "Docs2/y.md", "docs-extra/z.md", "z/zz/zzz/q.md", "z/a.md", "émoji/ü.md"]
+        let files = rels.map { root.appendingPathComponent($0) }
+            + [URL(fileURLWithPath: "/elsewhere/out.md"), URL(fileURLWithPath: "/wx/near.md")]
+        XCTAssertEqual(WorkspaceModel.buildTree(root: root, files: files),
+                       referenceTree(dir: root, files: files))
+        XCTAssertEqual(WorkspaceModel.buildTree(root: root, files: files.reversed()),
+                       referenceTree(dir: root, files: files))
+    }
+
+    private func referenceTree(dir: URL, files: [URL]) -> [FileNode] {
+        let prefix = dir.path + "/"
+        let under = files.filter { $0.path.hasPrefix(prefix) }
+        var fileNodes: [FileNode] = []
+        var subdirNames: Set<String> = []
+        for f in under {
+            let rest = String(f.path.dropFirst(prefix.count))
+            if let slash = rest.firstIndex(of: "/") {
+                subdirNames.insert(String(rest[rest.startIndex..<slash]))
+            } else {
+                fileNodes.append(FileNode(id: f.path, name: rest, url: f, isDirectory: false, children: []))
+            }
+        }
+        let dirNodes: [FileNode] = subdirNames.map { name in
+            let sub = dir.appendingPathComponent(name)
+            return FileNode(id: sub.path, name: name, url: sub, isDirectory: true,
+                            children: referenceTree(dir: sub, files: under))
+        }
+        let byName: (FileNode, FileNode) -> Bool = {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
+        return dirNodes.sorted(by: byName) + fileNodes.sorted(by: byName)
+    }
+
     @MainActor
     func test_changingRootCollapsesTheTree() throws {
         let file = try touch("a/doc.md")
@@ -225,5 +333,128 @@ final class WorkspaceRootBoundTests: XCTestCase {
         let root = tmp.appendingPathComponent("w")
         XCTAssertEqual(WorkspaceModel.enumerate(root: root).files.count, 5)
         XCTAssertEqual(WorkspaceModel.enumerate(root: root, maxFiles: 3).files.count, 3)
+    }
+
+    /// The bound counts every entry visited, not only Markdown found: a root
+    /// full of generated non-Markdown files must still stop the walk.
+    func test_enumerateStopsAfterMaxEntriesVisited() throws {
+        let root = tmp.appendingPathComponent("big")
+        for i in 0..<40 { try touch(root.appendingPathComponent("gen/f\(i).txt")) }
+        try touch(root.appendingPathComponent("readme.md"))
+        let r = WorkspaceModel.enumerate(root: root, maxEntries: 10)
+        XCTAssertEqual(r.visited, 11, "10 processed, then the 11th stops the walk")
+        XCTAssertGreaterThan(WorkspaceModel.enumerate(root: root).visited, 40)
+    }
+
+    /// A folder is always visited before what's inside it, so the only
+    /// Markdown file at the bottom of a chain of folders is entry 9: a cap
+    /// of 5 never collects it.
+    func test_maxEntriesStopsTheWalkBeforeLaterMarkdown() throws {
+        let root = tmp.appendingPathComponent("chain")
+        let deep = (1...8).map { "d\($0)" }.joined(separator: "/") + "/readme.md"
+        try touch(root.appendingPathComponent(deep))
+        XCTAssertEqual(WorkspaceModel.enumerate(root: root).files.count, 1)
+        XCTAssertTrue(WorkspaceModel.enumerate(root: root, maxEntries: 5).files.isEmpty)
+    }
+}
+
+/// Walk counts, never timings: showing the Files tab and ⌘P reuse a recent
+/// walk; Open Folder walks once; a stale or forced refresh still walks.
+@MainActor
+final class WorkspaceRefreshTests: XCTestCase {
+    private var tmp: URL!
+    private var clock: TimeInterval = 1000
+
+    override func setUpWithError() throws {
+        tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("wsr-" + UUID().uuidString).standardizedFileURL
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: tmp)
+    }
+    private func write(_ rel: String) throws -> URL {
+        let u = tmp.appendingPathComponent(rel)
+        try FileManager.default.createDirectory(at: u.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "# x\n".write(to: u, atomically: true, encoding: .utf8)
+        return u
+    }
+    private func waitIdle(_ model: WorkspaceModel, file: StaticString = #filePath, line: UInt = #line) {
+        let deadline = Date().addingTimeInterval(10)
+        while !model.isIdle && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(model.isIdle, "workspace walk never finished", file: file, line: line)
+    }
+    private func controller() throws -> PreviewController {
+        let doc = try write("doc.md")
+        let c = PreviewController(fileURL: doc, workspaceClock: { [unowned self] in self.clock })
+        waitIdle(c.workspace)
+        return c
+    }
+
+    func test_filesTabAndPaletteReuseARecentWalk() throws {
+        let c = try controller()
+        let before = c.workspace.walkCount
+        c.sidebarMode = .files
+        waitIdle(c.workspace)
+        c.sidebarMode = .outline
+        c.sidebarMode = .files
+        c.sidebarMode = .files
+        c.openSearchPalette()
+        c.openSearchPalette()
+        waitIdle(c.workspace)
+        XCTAssertEqual(c.workspace.walkCount - before, 0)
+    }
+
+    func test_openFolderWalksOnce() throws {
+        let c = try controller()
+        let before = c.workspace.walkCount
+        XCTAssertTrue(c.setWorkspaceRoot(tmp))
+        c.sidebarMode = .files
+        waitIdle(c.workspace)
+        XCTAssertEqual(c.workspace.walkCount - before, 1)
+    }
+
+    func test_staleIndexIsRewalkedAndPicksUpNewFiles() throws {
+        let c = try controller()
+        _ = try write("notes/added.md")
+        clock += WorkspaceModel.freshness + 1
+        let before = c.workspace.walkCount
+        c.openSearchPalette()
+        waitIdle(c.workspace)
+        XCTAssertEqual(c.workspace.walkCount - before, 1)
+        XCTAssertTrue(c.workspace.markdownFiles.contains { $0.lastPathComponent == "added.md" })
+
+        _ = try write("more.md")
+        clock += WorkspaceModel.freshness + 1
+        c.sidebarMode = .outline
+        c.sidebarMode = .files
+        waitIdle(c.workspace)
+        XCTAssertEqual(c.workspace.walkCount - before, 2)
+        XCTAssertTrue(c.workspace.markdownFiles.contains { $0.lastPathComponent == "more.md" })
+    }
+
+    /// Rename-follow and other forced rebuilds ignore freshness.
+    func test_forcedRebuildWalksEvenWhenFresh() throws {
+        let c = try controller()
+        _ = try write("fresh.md")
+        let before = c.workspace.walkCount
+        c.workspace.rebuild()
+        waitIdle(c.workspace)
+        XCTAssertEqual(c.workspace.walkCount - before, 1)
+        XCTAssertTrue(c.workspace.markdownFiles.contains { $0.lastPathComponent == "fresh.md" })
+    }
+
+    func test_renameFollowRewalksEvenWhenFresh() throws {
+        let c = try controller()
+        c.renameFollowDelay = 0
+        let moved = tmp.appendingPathComponent("renamed.md")
+        try FileManager.default.moveItem(at: c.fileURL, to: moved)
+        let before = c.workspace.walkCount
+        c.documentMoved(to: moved)
+        waitIdle(c.workspace)
+        XCTAssertEqual(c.workspace.walkCount - before, 1)
+        XCTAssertEqual(c.workspace.markdownFiles.map(\.lastPathComponent), ["renamed.md"])
     }
 }
