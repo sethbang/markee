@@ -227,6 +227,8 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `Tests/{util,render,wikilink,reflow,quickedit,theme}.test.js` — Node `--test` suites
   (helpers, render snapshot + source lines + attrs allowlist, wiki-links,
   reflow, page a11y rules); `Tests/snapshots/sample.html` is the render golden;
+  `Tests/fixtures/task-lines.json` is the task-line fixture shared by
+  `render.test.js` and `TaskLineFixtureTests`;
   `Tests/ci-config.test.js` pins the workflow hardening below and the plist
   version check; `Tests/docs.test.js` keeps SECURITY/CONTRIBUTING/README in
   step with the code (bridge kinds, export CSP, reveal-in-Finder types,
@@ -313,8 +315,11 @@ two Quick Look extensions under `Contents/PlugIns/`.
   cycle that leaks every closed window.
 - **Quick Look blocks all remote loads** with a `WKContentRuleList`
   (`WebRenderer.loadTemplate`, fails closed). Content-blocker regexes have no
-  `|` alternation — one rule per scheme.
-- **FileWatcher.attach() must not call cancelInternal().** It would clobber the `changeDebounce` that `scheduleReattach()` schedules right before invoking `attach()`. Use `releaseSource()` (just the dispatch source). Caught by `test_atomicRenameFiresCallbackAfterReattach`.
+  `|` alternation — one rule per scheme. The shared template CSP still allows
+  `https:` images/media (the app shows them), so in Quick Look this list is
+  the only barrier; `QuickLookRemoteBlockTests` renders remote images and
+  media against a loopback listener and asserts no connection is made.
+- **FileWatcher.attach() must not call cancelInternal().** It would clobber the `changeDebounce` that `scheduleReattach()` schedules right before invoking `attach()`. Use `releaseSource()` (just the dispatch source). Caught by `test_atomicRenameFiresCallbackAfterReattach`. Each work item clears its own `changeDebounce`/`reattachItem` slot when it runs, so the test-only `watchedInode`, `hasPendingChange` and `hasPendingReattach` (combined as `isSettled(on:)` in `FileWatcherTestSupport.swift`) tell tests when a save's event burst is over.
 - **Task and heading source lines come from markdown-it's token maps**, stamped
   as `data-line` by `sourceLinePlugin` in `render-core.js` with
   `env.lineOffset` = the front-matter line count, so they index the ORIGINAL
@@ -332,7 +337,9 @@ two Quick Look extensions under `Contents/PlugIns/`.
   `data-line-end` from anything without it, and markdown-it-attrs can't set
   them, so raw HTML can't forge a range. `splitFrontMatter` is the one
   front-matter definition (render, lines, reflow); `Tests/render.test.js`
-  checks every stamped task line against the Swift regex and range nesting.
+  checks range nesting and that every stamped task line matches
+  `Tests/fixtures/task-lines.json`, whose lines `TaskLineFixtureTests` feeds
+  to `TaskToggle`.
 - **`.markee-html-block` wraps only self-contained raw HTML outside an open
   partial HTML context.** One open-tag stack runs across the document's
   `html_block`s; a wrapper inside an open `<p>`, `<details>`, `<table>` or
@@ -435,7 +442,7 @@ two Quick Look extensions under `Contents/PlugIns/`.
   every assignment toggles the process-wide sudden-termination count; that
   hold is what keeps Info.plist's `NSSupportsSuddenTermination` safe.
   `onJSCall`, `jsResult`, `writeFile`, `appBundleURL`, `discardPrompt`,
-  `onAnnounce`, `findPasteboard`, `renameFollowDelay`, `renameFileSystem` and the `suddenTermination:` init parameter are test hooks.
+  `onAnnounce`, `findPasteboard`, `renameFollowDelay`, `renameFileSystem`, `onWatcherChange` and the `suddenTermination:` init parameter are test hooks, and `watcher` is `private(set)` only so tests can read it.
 - **Renaming the app means updating four things in lockstep**: bundle id (`com.markee.preview`), URL schemes (`markee-app`, `markee-doc`), JS global (`window.markee`), and the `webkit.messageHandlers` name (`markee`).
 - **The custom titlebar relies on `WindowAccessor` flipping `titlebarAppearsTransparent` / `titleVisibility` / `.fullSizeContentView` on the host `NSWindow`.** SwiftUI's `.toolbar` modifier reintroduces a toolbar area — don't add it back. The traffic-light gutter in `MarkeeTitlebar` is reserved by `leftGutter: 78` and mirrored on the right; the centered filename's symmetric inset (`titleInset`) is derived from the gutter plus the toggle and chevron widths, so adding a titlebar control means adding its width there. The filename truncates (middle) rather than drawing under the controls.
 - **`pickActiveHeading` (util.js) and the IntersectionObserver (app.js) are paired.** The observer uses `rootMargin: "0px 0px -80% 0px"` to fire when a heading enters the top 20% of the viewport; the helper picks the last heading whose top is ≤ 20% of viewport height. If you change one, change the other to match.

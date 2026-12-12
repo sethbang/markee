@@ -29,6 +29,29 @@ final class FileWatcher {
         queue.sync { cancelInternal() }
     }
 
+    /// Inode of the file the live source watches, or nil while detached.
+    /// Lets tests wait for the async attach instead of sleeping.
+    var watchedInode: UInt64? {
+        queue.sync {
+            guard let source else { return nil }
+            var info = stat()
+            guard fstat(Int32(source.handle), &info) == 0 else { return nil }
+            return UInt64(info.st_ino)
+        }
+    }
+
+    /// True while a debounced change is scheduled but hasn't been handed to
+    /// the main queue yet.
+    var hasPendingChange: Bool {
+        queue.sync { changeDebounce != nil }
+    }
+
+    /// True while a reattach (after a rename/delete, or polling a missing
+    /// path) is scheduled. Lets tests wait for a save's whole event burst.
+    var hasPendingReattach: Bool {
+        queue.sync { reattachItem != nil }
+    }
+
     private func cancelInternal() {
         reattachItem?.cancel(); reattachItem = nil
         changeDebounce?.cancel(); changeDebounce = nil
@@ -90,6 +113,7 @@ final class FileWatcher {
         reattachItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            self.reattachItem = nil
             if FileManager.default.fileExists(atPath: self.url.path) {
                 self.attachNow(retry: attempt)
             } else {
@@ -108,6 +132,7 @@ final class FileWatcher {
         changeDebounce?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            self.changeDebounce = nil
             DispatchQueue.main.async { self.onChange() }
         }
         changeDebounce = item

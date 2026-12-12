@@ -232,6 +232,54 @@ final class DocSchemeHandlerServingTests: XCTestCase {
         XCTAssertEqual(mimeType(for: "zzz-unknown"), "application/octet-stream")
     }
 
+    /// The start path itself must refuse an escape: a 403 carrying none of
+    /// the target's bytes, whatever the Range header asks for.
+    func test_escapeIsForbiddenThroughStart() async throws {
+        let outside = root.deletingLastPathComponent()
+            .appendingPathComponent("\(root.lastPathComponent)-outside")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let secret = "TOP-SECRET-BYTES"
+        try Data(secret.utf8).write(to: outside.appendingPathComponent("secret.png"))
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("out.png"),
+            withDestinationURL: outside.appendingPathComponent("secret.png"))
+        let sibling = outside.lastPathComponent
+        let handler = DocSchemeHandler(docRoot: root)
+        for path in ["..%2F\(sibling)%2Fsecret.png", "%2e%2e/\(sibling)/secret.png",
+                     "a/%2E%2E%2F%2E%2E/\(sibling)/secret.png", "out.png"] {
+            for range in [nil, "bytes=0-"] as [String?] {
+                let label = "\(path) \(range ?? "-")"
+                let task = await serve(handler, request(path, range: range))
+                XCTAssertEqual(task.response?.statusCode, 403, label)
+                XCTAssertNil(task.body.range(of: Data(secret.utf8)), label)
+                XCTAssertNil(task.response?.value(forHTTPHeaderField: "Access-Control-Allow-Origin"), label)
+            }
+        }
+    }
+
+    func test_imagesAreServedWithTheirTypeFromSubfolders() async throws {
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("img"), withIntermediateDirectories: true)
+        try write("img/pic.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>")
+        try write("img/pic.PNG", "png")
+        try write("blob.zzz-unknown", "?")
+        let handler = DocSchemeHandler(docRoot: root)
+        let cases = ["img/pic.svg": "image/svg+xml", "img/pic.PNG": "image/png",
+                     "blob.zzz-unknown": "application/octet-stream"]
+        for (path, type) in cases {
+            let task = await serve(handler, request(path))
+            XCTAssertEqual(task.response?.statusCode, 200, path)
+            XCTAssertEqual(task.response?.value(forHTTPHeaderField: "Content-Type"), type, path)
+            XCTAssertEqual(task.body, try Data(contentsOf: root.appendingPathComponent(path)), path)
+        }
+    }
+
+    func test_missingParentIs404() async {
+        let task = await serve(DocSchemeHandler(docRoot: root), request("no/such/dir/x.png"))
+        XCTAssertEqual(task.response?.statusCode, 404)
+    }
+
     /// Calling into a stopped WKURLSchemeTask raises; nothing may arrive after stop.
     func test_nothingIsDeliveredAfterStop() async throws {
         try Data(count: 1 << 20).write(to: root.appendingPathComponent("v.mp4"))
@@ -244,5 +292,67 @@ final class DocSchemeHandlerServingTests: XCTestCase {
         handler.webView(webView, stop: task)
         await fulfillment(of: [done], timeout: 1)
         XCTAssertEqual(task.callsAfterStop, 0)
+    }
+}
+
+@MainActor
+final class BundleSchemeHandlerServingTests: XCTestCase {
+    private var base: URL!
+    private var webRoot: URL!
+    private let webView = WKWebView()
+
+    override func setUpWithError() throws {
+        base = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MarkeeBundleServing-\(UUID().uuidString)")
+        webRoot = base.appendingPathComponent("web")
+        try FileManager.default.createDirectory(
+            at: webRoot.appendingPathComponent("vendor"), withIntermediateDirectories: true)
+        try Data("SECRET".utf8).write(to: base.appendingPathComponent("secret.js"))
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: base)
+    }
+
+    private func serve(_ path: String) async -> FakeSchemeTask {
+        let req = URLRequest(url: URL(string: "\(BundleSchemeHandler.scheme)://app/\(path)")!)
+        let task = FakeSchemeTask(req, finished: expectation(description: "finished"))
+        BundleSchemeHandler(webRoot: webRoot).webView(webView, start: task)
+        await fulfillment(of: [task.finished], timeout: 5)
+        return task
+    }
+
+    func test_servesFilesWithTypeAndLength() async throws {
+        let files = ["template.html": ("<p>hi</p>", "text/html; charset=utf-8"),
+                     "vendor/lib.js": ("1;", "application/javascript; charset=utf-8"),
+                     "theme.css": ("a{}", "text/css; charset=utf-8"),
+                     "icon.svg": ("<svg/>", "image/svg+xml"),
+                     "blob.zzz-unknown": ("?", "application/octet-stream")]
+        for (path, (text, type)) in files {
+            try Data(text.utf8).write(to: webRoot.appendingPathComponent(path))
+            let task = await serve(path)
+            XCTAssertEqual(task.response?.statusCode, 200, path)
+            XCTAssertEqual(task.response?.value(forHTTPHeaderField: "Content-Type"), type, path)
+            XCTAssertEqual(task.response?.value(forHTTPHeaderField: "Content-Length"), String(text.utf8.count), path)
+            XCTAssertEqual(task.body, Data(text.utf8), path)
+        }
+    }
+
+    func test_missingFileAndDirectoryAre404() async {
+        for path in ["nope.js", "vendor"] {
+            let task = await serve(path)
+            XCTAssertEqual(task.response?.statusCode, 404, path)
+        }
+    }
+
+    func test_escapeIsForbiddenWithoutTheFileBytes() async throws {
+        try FileManager.default.createSymbolicLink(
+            at: webRoot.appendingPathComponent("out.js"),
+            withDestinationURL: base.appendingPathComponent("secret.js"))
+        for path in ["..%2Fsecret.js", "%2e%2e/secret.js", "vendor/%2E%2E%2F%2E%2E/secret.js", "out.js"] {
+            let task = await serve(path)
+            XCTAssertEqual(task.response?.statusCode, 403, path)
+            XCTAssertNil(task.body.range(of: Data("SECRET".utf8)), path)
+        }
     }
 }

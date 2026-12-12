@@ -71,7 +71,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
 
     @Published private(set) var fileURL: URL
     let workspace: WorkspaceModel
-    private var watcher: FileWatcher?
+    private(set) var watcher: FileWatcher?
     private var lastGoodSource: String = ""
     private var templateLoaded = false
     private var pendingRender: String?
@@ -327,6 +327,7 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
         }, onChange: { [weak self] in
             guard let self, self.watchGeneration == generation else { return }
             let ownWrite = self.consumeSelfWrite()
+            defer { self.onWatcherChange?(ownWrite) }
             if self.quickEdit.open {
                 if !ownWrite { self.noticeDiskChangeDuringEdit() }
                 return
@@ -1080,6 +1081,9 @@ final class PreviewController: NSObject, ObservableObject, WKScriptMessageHandle
     /// The main-menu item (⌘↩'s only route) stays enabled while an edit is
     /// open, so one refused for permissions can still be saved once fixed.
     var quickEditMenuEnabled: Bool { canQuickEdit || quickEdit.open }
+    /// Tests only: observes every handled watcher event, after it is handled,
+    /// with whether it was Markee's own write.
+    var onWatcherChange: ((Bool) -> Void)?
     /// Tests only: observes every `callJS`.
     var onJSCall: ((String, [Any]) -> Void)?
     /// Tests only: answers `callJS` in place of the page.

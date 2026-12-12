@@ -4,7 +4,9 @@ import Foundation
 enum TaskToggle {
     /// A task item's marker line: optional indent and blockquote `>`s, a bullet
     /// or `1.`/`1)` ordinal, then `[ ]`/`[x]`. Must accept every line
-    /// render-core stamps as a task (`data-line`), and nothing else.
+    /// render-core stamps as a task (`data-line`), and nothing else:
+    /// `TaskLineFixtureTests` runs it over the stamps recorded in
+    /// `Tests/fixtures/task-lines.json`, which `Tests/render.test.js` checks.
     private static let regex = try? NSRegularExpression(
         pattern: "^(\\s*(?:>\\s*)*(?:[-+*]|\\d+[.)])\\s+\\[)([ xX])(\\].*)$")
 
