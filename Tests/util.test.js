@@ -10,7 +10,7 @@ const {
     slugify, pickActiveHeading,
     codeLanguageFromClass, wordCount, readingMinutes,
     headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle,
-    maskCurrencyDollars, scrollBehavior, MARKDOWN_EXTENSIONS, isMarkdownPath
+    scrollBehavior, MARKDOWN_EXTENSIONS, isMarkdownPath
 } = require(path.join(__dirname, "..", "Resources", "web", "util.js"));
 
 test("slugify — basic kebabification", () => {
@@ -193,29 +193,6 @@ test("shouldSuppressTaskToggle — a selection drag does not toggle", () => {
 test("shouldSuppressTaskToggle — the checkbox itself always toggles", () => {
     assert.equal(shouldSuppressTaskToggle({ onCheckbox: true, hasSelection: true }), false);
     assert.equal(shouldSuppressTaskToggle({ onCheckbox: true, dx: 90, dy: 90 }), false);
-});
-
-test("maskCurrencyDollars — money in prose is masked", () => {
-    const M = "";
-    assert.equal(
-        maskCurrencyDollars("peak need is ~$127k, Prolific ~$350M", M),
-        `peak need is ~${M}127k, Prolific ~${M}350M`
-    );
-    assert.equal(maskCurrencyDollars("paid $100/hour", M), `paid ${M}100/hour`);
-});
-
-test("maskCurrencyDollars — inline math survives", () => {
-    const M = "";
-    assert.equal(maskCurrencyDollars("Inline: $a^2 + b^2 = c^2$.", M), "Inline: $a^2 + b^2 = c^2$.");
-    assert.equal(maskCurrencyDollars("no dollars here", M), "no dollars here");
-    assert.equal(maskCurrencyDollars("", M), "");
-    assert.equal(maskCurrencyDollars(null, M), "");
-});
-
-test("maskCurrencyDollars — $$ display math is left alone", () => {
-    const M = "";
-    assert.equal(maskCurrencyDollars("$$5 + 5$$", M), "$$5 + 5$$");
-    assert.equal(maskCurrencyDollars("$$\n1 + 2\n$$", M), "$$\n1 + 2\n$$");
 });
 
 test("scrollBehavior — smooth unless reduced motion is requested", () => {

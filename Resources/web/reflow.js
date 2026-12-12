@@ -29,6 +29,11 @@
         return s.replace(/^\s+/, "");
     }
 
+    function spansLines(inline) {
+        return !!(inline && inline.children) &&
+            inline.children.some((c) => c.type === "math_inline" && c.content.indexOf("\n") !== -1);
+    }
+
     function reflow(source, md) {
         const src = String(source == null ? "" : source);
         if (!md || typeof md.parse !== "function") return src;
@@ -51,6 +56,7 @@
             const inline = tokens[i + 1];
             const content = inline && inline.type === "inline" ? inline.content : "";
             if (HARD_BREAK.test(content)) continue;   // verbatim
+            if (spansLines(inline)) continue;         // a TeX `%` comment would swallow the joined line
             const s = t.map[0], e = t.map[1];
             if (e - s <= 1) continue;                 // single line: nothing to merge
             let merged = lines[s];                    // first line verbatim (keeps marker/>/indent)

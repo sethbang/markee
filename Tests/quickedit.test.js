@@ -111,6 +111,7 @@ test("blockInfo labels lists and html blocks", () => {
     assert.deepEqual(blockInfo("OL", []), { mode: "prose", label: "Edit List" });
     assert.deepEqual(blockInfo("DIV", ["markee-html-block"]), { mode: "code", label: "Edit Block" });
     assert.deepEqual(blockInfo("DIV", ["other"]), { mode: "prose", label: "Edit Block" });
+    assert.deepEqual(blockInfo("DIV", ["math-display"]), { mode: "code", label: "Edit Math" });
 });
 
 const synOf = s => syntaxSpans(s, "prose").filter(x => x.syntax).map(x => x.text);

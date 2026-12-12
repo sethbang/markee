@@ -55,7 +55,7 @@
     const STAMP_ATTR = new RegExp("^data-" + STAMP_NAMES + "$", "i");
     const RANGE_TOKENS = new Set([
         "paragraph_open", "heading_open", "list_item_open", "bullet_list_open", "ordered_list_open", "blockquote_open", "table_open",
-        "hr", "dl_open", "dt_open", "dd_open"
+        "hr", "dl_open", "dt_open", "dd_open", "math_block"
     ]);
 
     const VOID_ELEMENTS = new Set([
@@ -207,6 +207,287 @@
         });
     }
 
+    // ---- math ---------------------------------------------------------------
+    // Math is cut out before any other inline rule (escapes, emphasis, the
+    // typographer) can rewrite the TeX, and handed to KaTeX verbatim by app.js.
+    // Delimiters: `$$…$$` and `\\[…\\]` display, `$…$` and `\\(…\\)` inline
+    // (two backslashes in the source: that is what reached KaTeX auto-render
+    // after markdown-it's escape rule, so `\(x\)` stays an ordinary escape).
+    // A single `$` opens only before a non-space that isn't an ASCII digit
+    // ("$5" is money) and closes only after a non-space and before a
+    // non-digit; `\$` is a literal dollar.
+    const isSpaceAt = (src, i) => i < 0 || i >= src.length || /\s/.test(src[i]);
+    const isDigitAt = (src, i) => { const c = src.charCodeAt(i); return c >= 0x30 && c <= 0x39; };
+
+    function escapedAt(src, i) {
+        let n = 0;
+        while (i - 1 - n >= 0 && src.charCodeAt(i - 1 - n) === 0x5C) n++;
+        return n % 2 === 1;
+    }
+
+    const MATH_DELIMS = {
+        "$": { close: "$", display: false },
+        "$$": { close: "$$", display: true },
+        "\\\\(": { close: "\\\\)", display: false },
+        "\\\\[": { close: "\\\\]", display: true }
+    };
+
+    function closerAt(src, kind, i) {
+        if (kind === "$") return !isSpaceAt(src, i - 1) && !isDigitAt(src, i + 1) && !escapedAt(src, i);
+        if (kind === "$$") return src.charCodeAt(i + 1) === 0x24 && !escapedAt(src, i);
+        return true;
+    }
+
+    // First closer at or after `from`, or -1. Openers are tried left to right,
+    // so the last answer is reused: without it every unclosed `$` would rescan
+    // to the end of the paragraph (quadratic).
+    function nextCloser(state, kind, from) {
+        const memo = state.markeeMath || (state.markeeMath = {});
+        const last = memo[kind];
+        if (last && from >= last.from && (last.at < 0 || from <= last.at)) return last.at;
+        const src = state.src, needle = MATH_DELIMS[kind].close;
+        let at = src.indexOf(needle, from);
+        while (at >= 0 && !closerAt(src, kind, at)) at = src.indexOf(needle, at + 1);
+        memo[kind] = { from: from, at: at };
+        return at;
+    }
+
+    // A construct that wins over math when it starts between an opener and
+    // its closer: a code span, an inline link's `](`, a `[label]` naming a
+    // defined reference, or a complete autolink or HTML tag. Other brackets
+    // and a bare `<` are ordinary TeX.
+    const TAG_AT = /<(?:[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^"'=<>`\x00-\x20]+|'[^']*'|"[^"]*"))?)*\s*\/?|\/[A-Za-z][A-Za-z0-9-]*\s*|!--[\s\S]*?--|[A-Za-z][A-Za-z0-9+.-]{1,31}:[^<>\x00-\x20]*|[A-Za-z0-9.!#$%&'*+\/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]{0,61}[A-Za-z0-9])?)>/y;
+
+    // Link labels are at most 999 characters, which bounds the scan.
+    function labelEndAt(src, i) {
+        for (let j = i + 1; j < src.length && j <= i + 1000; j++) {
+            const c = src.charCodeAt(j);
+            if (c === 0x5B && !escapedAt(src, j)) return -1;
+            if (c === 0x5D && !escapedAt(src, j)) return j;
+        }
+        return -1;
+    }
+
+    // Only a construct that resolves wins, so `$\mathbb{Z}[[x]]$` stays TeX.
+    function wikiOrFootnoteAt(state, i) {
+        const src = state.src, env = state.env || {};
+        if (src.charCodeAt(i + 1) === 0x5E) {
+            const end = labelEndAt(src, i + 1);
+            const refs = env.footnotes && env.footnotes.refs;
+            return end > i + 2 && !!refs && Object.prototype.hasOwnProperty.call(refs, ":" + src.slice(i + 2, end));
+        }
+        if (src.charCodeAt(i + 1) !== 0x5B || !env.wikiIndex) return false;
+        const end = labelEndAt(src, i + 1);
+        if (end < 0 || src.charCodeAt(end + 1) !== 0x5D) return false;
+        const target = src.slice(i + 2, end).split("|")[0].split("#")[0].trim().toLowerCase();
+        return !!target && Object.prototype.hasOwnProperty.call(env.wikiIndex, target);
+    }
+
+    function referenceAt(state, i) {
+        if (escapedAt(state.src, i)) return false;
+        if (wikiOrFootnoteAt(state, i)) return true;
+        const refs = state.env && state.env.references;
+        if (!refs) return false;
+        const src = state.src, end = labelEndAt(src, i);
+        if (end < 0) return false;
+        let label = src.slice(i + 1, end);
+        if (src.charCodeAt(end + 1) === 0x5B) {
+            const end2 = labelEndAt(src, end + 1);
+            if (end2 > end + 2) label = src.slice(end + 2, end2);
+        }
+        const key = state.md.utils.normalizeReference(label);
+        return !!key && Object.prototype.hasOwnProperty.call(refs, key);
+    }
+
+    function blockerAt(state, i) {
+        const src = state.src, c = src.charCodeAt(i);
+        if (c === 0x60) return !escapedAt(src, i);
+        if (c === 0x5D) return src.charCodeAt(i + 1) === 0x28 && !escapedAt(src, i);
+        if (c === 0x5B) return referenceAt(state, i);
+        if (c === 0x3C) { TAG_AT.lastIndex = i; return TAG_AT.test(src); }
+        return false;
+    }
+
+    // Memoized like nextCloser, for the same reason.
+    function nextBlocker(state, from) {
+        const memo = state.markeeMath || (state.markeeMath = {});
+        const last = memo.blocker;
+        if (last && from >= last.from && (last.at < 0 || from <= last.at)) return last.at;
+        const src = state.src;
+        let at = from;
+        while (at < src.length && !blockerAt(state, at)) at++;
+        if (at >= src.length) at = -1;
+        memo.blocker = { from: from, at: at };
+        return at;
+    }
+
+    function nextRightBracket(state, from) {
+        const memo = state.markeeMath || (state.markeeMath = {});
+        const last = memo.bracket;
+        if (last && from >= last.from && (last.at < 0 || from <= last.at)) return last.at;
+        const src = state.src;
+        let at = src.indexOf("]", from);
+        while (at >= 0 && escapedAt(src, at)) at = src.indexOf("]", at + 1);
+        memo.bracket = { from: from, at: at };
+        return at;
+    }
+
+    // `**$x** and y$`: a run inside the TeX that can only close an emphasis
+    // opened before the `$` belongs to that emphasis. Intraword runs
+    // (`$a*b$`) can also open, so they stay TeX.
+    function nextCloseOnlyRun(state, marker, from) {
+        const memo = state.markeeMath || (state.markeeMath = {});
+        // scanDelims reads posMax, so a link label's answer is its own.
+        const key = "run" + marker + ":" + state.posMax, last = memo[key];
+        if (last && from >= last.from && (last.at < 0 || from <= last.at)) return last.at;
+        const src = state.src;
+        let at = -1;
+        for (let i = src.indexOf(String.fromCharCode(marker), from); i >= 0; i = src.indexOf(String.fromCharCode(marker), i + 1)) {
+            // `x^*` is a superscript star, not the end of an emphasis.
+            if (src.charCodeAt(i - 1) === marker || src.charCodeAt(i - 1) === 0x5E || escapedAt(src, i)) continue;
+            const run = state.scanDelims(i, marker === 0x2A);
+            if (run.can_close && !run.can_open) { at = i; break; }
+        }
+        memo[key] = { from: from, at: at };
+        return at;
+    }
+
+    // Emphasis openers still unmatched, counted incrementally: the list only
+    // grows while one inline level is tokenized.
+    function openEmphasis(state, marker) {
+        const memo = state.markeeMath || (state.markeeMath = {});
+        let e = memo.emphasis;
+        if (!e || e.list !== state.delimiters || e.n > state.delimiters.length) {
+            e = memo.emphasis = { list: state.delimiters, n: 0, 0x2A: 0, 0x5F: 0 };
+        }
+        for (; e.n < e.list.length; e.n++) {
+            const d = e.list[e.n];
+            if (d.marker !== 0x2A && d.marker !== 0x5F) continue;
+            if (d.close && e[d.marker]) e[d.marker]--;
+            else if (d.open) e[d.marker]++;
+        }
+        return e[marker];
+    }
+
+    function closesOpenEmphasis(state, from, to) {
+        for (const marker of [0x2A, 0x5F]) {
+            const at = nextCloseOnlyRun(state, marker, from);
+            if (at >= 0 && at < to && openEmphasis(state, marker) > 0) return true;
+        }
+        return false;
+    }
+
+    function mathInline(state, silent) {
+        const src = state.src, pos = state.pos, max = state.posMax;
+        let kind;
+        if (src.charCodeAt(pos) === 0x24) {
+            kind = src.charCodeAt(pos + 1) === 0x24 ? "$$" : "$";
+            if (kind === "$" && (pos + 1 >= max || isSpaceAt(src, pos + 1) || isDigitAt(src, pos + 1))) return false;
+        } else if (src.charCodeAt(pos) === 0x5C && src.charCodeAt(pos + 1) === 0x5C) {
+            const c = src[pos + 2];
+            if (c !== "(" && c !== "[") return false;
+            kind = "\\\\" + c;
+        } else {
+            return false;
+        }
+        const delim = MATH_DELIMS[kind];
+        const start = pos + kind.length;
+        const at = nextCloser(state, kind, start);
+        const blocker = at >= 0 ? nextBlocker(state, start) : -1;
+        let closed = at >= 0 && at + delim.close.length <= max && (blocker < 0 || blocker >= at);
+        // Silent calls come from link-label scanning: a `]` before the closer
+        // may end the label, so let the label win; the label's own
+        // (non-silent) parse still finds math that fits inside it.
+        if (closed && silent) {
+            const bracket = nextRightBracket(state, start);
+            if (bracket >= 0 && bracket < at) closed = false;
+        }
+        if (closed && closesOpenEmphasis(state, start, at)) closed = false;
+        const content = closed ? src.slice(start, at) : "";
+        if (!content.trim()) {
+            if (kind !== "$$") return false;
+            // An unpaired `$$` stays text whole; its second `$` opening inline
+            // math would pair with some later, unrelated dollar.
+            if (!silent) state.pending += "$$";
+            state.pos += 2;
+            return true;
+        }
+        if (!silent) {
+            const t = state.push("math_inline", "math", 0);
+            t.content = content;
+            t.markup = kind;
+            t.meta = { display: delim.display };
+        }
+        state.pos = at + delim.close.length;
+        return true;
+    }
+
+    // Searches [from, to) only: an unbounded indexOf per continuation line
+    // rescans the rest of the document each time.
+    function firstUnescapedDoubleDollar(src, from, to) {
+        for (let i = from; i + 2 <= to; i++) {
+            if (src.charCodeAt(i) === 0x24 && src.charCodeAt(i + 1) === 0x24 && !escapedAt(src, i)) return i;
+        }
+        return -1;
+    }
+
+    // A paragraph-level `$$` block: from a line opening with `$$` to the first
+    // `$$` that ends a line, with no blank line between (a blank line always
+    // split the math before). It never interrupts a paragraph, so `$$` lines
+    // inside one stay inline `span.math-display`. Unclosed, or text after the
+    // closer: not a block, and the paragraph's inline rule takes it.
+    function mathBlock(state, startLine, endLine, silent) {
+        const src = state.src;
+        if (state.sCount[startLine] - state.blkIndent >= 4) return false;
+        let from = state.bMarks[startLine] + state.tShift[startLine];
+        let max = state.eMarks[startLine];
+        if (src.charCodeAt(from) !== 0x24 || src.charCodeAt(from + 1) !== 0x24) return false;
+        from += 2;
+        const parts = [];
+        let line = startLine;
+        for (;;) {
+            const k = firstUnescapedDoubleDollar(src, from, max);
+            if (k >= 0) {
+                if (src.slice(k + 2, max).trim()) return false;
+                parts.push(src.slice(from, k));
+                break;
+            }
+            parts.push(src.slice(from, max));
+            line++;
+            if (line >= endLine) return false;
+            from = state.bMarks[line] + state.tShift[line];
+            max = state.eMarks[line];
+            if (from >= max || state.sCount[line] < state.blkIndent) return false;
+        }
+        const content = parts.join("\n");
+        if (!content.trim()) return false;
+        if (silent) return true;
+        state.line = line + 1;
+        const t = state.push("math_block", "div", 0);
+        t.block = true;
+        t.content = content;
+        t.markup = "$$";
+        t.map = [startLine, state.line];
+        t.attrSet("class", "math-display");
+        return true;
+    }
+
+    function mathPlugin(md) {
+        md.inline.ruler.before("escape", "math_inline", mathInline);
+        md.block.ruler.before("fence", "math_block", mathBlock);
+        md.renderer.rules.math_inline = function (tokens, idx) {
+            const t = tokens[idx];
+            // Backslash kinds are marked so a KaTeX failure can restore them.
+            const kind = t.markup === "\\\\(" ? ' data-math-delim="paren"' :
+                t.markup === "\\\\[" ? ' data-math-delim="bracket"' : "";
+            return '<span class="math-' + (t.meta && t.meta.display ? "display" : "inline") + '"' + kind + ">" +
+                escapeHtml(t.content) + "</span>";
+        };
+        md.renderer.rules.math_block = function (tokens, idx, options, env, slf) {
+            return "<div" + slf.renderAttrs(tokens[idx]) + ">" + escapeHtml(tokens[idx].content) + "</div>\n";
+        };
+    }
+
     // Local slug for [[Note#Heading]] fragments. Mirrors util.js slugify's base
     // branch; kept inline so render-core stays Node-requirable without util.js.
     function wikiSlug(s) {
@@ -221,7 +502,7 @@
         let text = "";
         const walk = (tokens) => {
             for (const t of tokens) {
-                if (t.type === "text" || t.type === "code_inline") text += t.content;
+                if (t.type === "text" || t.type === "code_inline" || t.type === "math_inline") text += t.content;
                 else if (t.type !== "image" && t.children) walk(t.children);
             }
         };
@@ -382,6 +663,7 @@
         // source-range stamps are render-core's alone.
         use(deps.attrs, { allowedAttributes: ["id", "class", new RegExp("^data-(?!" + STAMP_NAMES + "$)", "i"), "width", "height", "lang", "title", "dir"] });
         use(deps.taskLists, { enabled: true, label: true });
+        m.use(mathPlugin);
         m.use(gfmAutolinkPlugin);
         m.use(wikiLinkPlugin);
         m.use(sourceLinePlugin);

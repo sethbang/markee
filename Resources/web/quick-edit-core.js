@@ -258,6 +258,7 @@
         if (tag === "LI") return { mode: "prose", label: "Edit List Item" };
         if (tag === "UL" || tag === "OL") return { mode: "prose", label: "Edit List" };
         if (tag === "DIV" && classes.includes("markee-html-block")) return { mode: "code", label: "Edit Block" };
+        if (tag === "DIV" && classes.includes("math-display")) return { mode: "code", label: "Edit Math" };
         if (tag === "TABLE") return { mode: "code", label: "Edit Table" };
         if (tag === "PRE") {
             return classes.includes("mermaid")

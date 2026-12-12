@@ -81,6 +81,74 @@ final class WebRendererTests: XCTestCase {
         XCTAssertFalse((result?["title"] as? String ?? "").hasPrefix("pwned"))
     }
 
+    /// Math is tokenized before Markdown parsing, so KaTeX typesets the TeX as
+    /// written (no `<em>` from `*`), money stays text, and a `$$` block keeps
+    /// its source stamps. readOnly is the Quick Look path.
+    func test_mathRendersTheTeXAsWritten() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/katex/katex.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        let source = #"""
+            It costs $5 when $a_1 * b_2$ is small, or ~$127k and ~$350M.
+
+            Macros carry over: $\gdef\markeeMacro{x}$ then $\markeeMacro$.
+
+            $$
+            \begin{aligned} a &= b \\ c &= \{d\} \end{aligned}
+            $$
+            """#
+        try await renderer.render(source: source, fileName: "m.md", readOnly: true)
+        let probe = try await renderer.webView.evaluateJavaScript("""
+            (() => {
+                const c = document.getElementById('content');
+                const inline = c.querySelector('span.math-inline');
+                const block = c.querySelector('div.math-display');
+                return JSON.stringify({
+                    katex: c.querySelectorAll('.katex').length,
+                    em: c.querySelectorAll('em').length,
+                    subs: inline ? inline.querySelectorAll('.msupsub').length : -1,
+                    errors: c.querySelectorAll('.katex-error').length,
+                    macro: Array.from(c.querySelectorAll('span.math-inline')).pop().querySelector('.katex-html').textContent,
+                    inlineTeX: inline ? inline.querySelector('annotation').textContent.trim() : null,
+                    blockTeX: block ? block.querySelector('annotation').textContent.trim() : null,
+                    blockLine: block ? block.getAttribute('data-line') : null,
+                    money: c.querySelector('p').firstChild.nodeValue,
+                    moneyTail: c.querySelector('p').lastChild.nodeValue
+                });
+            })()
+            """) as? String
+        let result = try JSONSerialization.jsonObject(with: Data((probe ?? "{}").utf8)) as? [String: Any] ?? [:]
+        XCTAssertEqual(result["katex"] as? Int, 4, "\(result)")
+        XCTAssertEqual(result["em"] as? Int, 0, "\(result)")
+        XCTAssertEqual(result["subs"] as? Int, 2, "\(result)")
+        XCTAssertEqual(result["errors"] as? Int, 0, "\(result)")
+        XCTAssertEqual(result["macro"] as? String, "x", "\(result)")
+        XCTAssertEqual(result["inlineTeX"] as? String, "a_1 * b_2", "\(result)")
+        XCTAssertEqual(result["blockTeX"] as? String, #"\begin{aligned} a &= b \\ c &= \{d\} \end{aligned}"#, "\(result)")
+        XCTAssertEqual(result["blockLine"] as? String, "4", "\(result)")
+        XCTAssertEqual(result["money"] as? String, "It costs $5 when ", "\(result)")
+        XCTAssertEqual(result["moneyTail"] as? String, " is small, or ~$127k and ~$350M.", "\(result)")
+
+        // Without a working KaTeX the source stays readable, delimiters restored.
+        let fallback = try await renderer.webView.evaluateJavaScript("""
+            (() => {
+                const real = window.katex.render;
+                window.katex.render = () => { throw new Error('boom'); };
+                try {
+                    window.markee.render({source: 'a $x^2$ b $$y$$ c \\\\\\\\(p\\\\\\\\) d \\\\\\\\[q\\\\\\\\]', fileName: 'm.md', readOnly: true});
+                    return document.getElementById('content').textContent.trim();
+                } finally { window.katex.render = real; }
+            })()
+            """) as? String
+        XCTAssertEqual(fallback, #"a $x^2$ b $$y$$ c \(p\) d \[q\]"#)
+    }
+
     /// Mermaid is lazy-loaded and injects inline styles: it must survive the CSP.
     func test_mermaidRendersUnderCSP() async throws {
         let webRoot = URL(fileURLWithPath: #filePath)
@@ -496,6 +564,8 @@ final class WebRendererTests: XCTestCase {
                 try { out[name] = await fn(); } catch (e) { out[name] = 'threw: ' + e; }
             };
             await step('render', () => window.markee.render({source: src, fileName: 'f.md', readOnly: false}));
+            await step('math', () => document.querySelectorAll('#content .katex').length === 1 &&
+                !window.__posts.includes('error'));
             await step('outline', () => Array.from(document.querySelectorAll('#content h1, #content h2')).map((h) => h.id).join(','));
             await step('export', async () => {
                 const body = (await window.markee.exportStandalone()).split('<body>')[1] || '';
@@ -532,6 +602,7 @@ final class WebRendererTests: XCTestCase {
         XCTAssertEqual(obj["scroll"] as? Bool, true, result)
         XCTAssertEqual(obj["click"] as? Bool, true, result)
         XCTAssertEqual(obj["context"] as? Bool, true, result)
+        XCTAssertEqual(obj["math"] as? Bool, true, result)
         for key in ["svgClick", "svgContext", "mathContext", "svgFind", "export2", "text2"] {
             XCTAssertEqual(obj[key] as? Bool, true, "\(key): \(result)")
         }

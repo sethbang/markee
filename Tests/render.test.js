@@ -557,3 +557,201 @@ test("unlabeled fence auto-detection is memoized across renders", () => {
     assert.equal(first, second);
     assert.ok(first.includes("hljs-"));
 });
+
+// ---- math tokenizer ---------------------------------------------------------
+// Math is captured before inline Markdown parsing, so KaTeX gets the TeX the
+// author wrote. Each entry: [tag, kind, tex] in document order.
+function mathOf(html) {
+    return [...html.matchAll(/<(span|div) class="math-(inline|display)"[^>]*>([^<]*)<\/\1>/g)]
+        .map((m) => [m[1], m[2], decodeEntities(m[3])]);
+}
+const renderMath = (src, env) => buildNodeRenderer().render(src, env);
+
+test("math: TeX reaches KaTeX verbatim (escapes, emphasis, typographer)", () => {
+    const cases = {
+        "$a*b*c$": "a*b*c",
+        "$a_1 * b_2$": "a_1 * b_2",
+        "$a_b_c$": "a_b_c",
+        "$\\{x\\}$": "\\{x\\}",
+        "$x = 50\\%$": "x = 50\\%",
+        "$f'(x)$": "f'(x)",
+        "$a -- b$": "a -- b",
+        "$a \\$ b$": "a \\$ b",
+        "$\\\\$": "\\\\"
+    };
+    for (const [src, tex] of Object.entries(cases)) {
+        assert.deepEqual(mathOf(renderMath(src + "\n")), [["span", "inline", tex]], src);
+    }
+    const aligned = "$$\\begin{aligned} a &= b \\\\ c &= d \\end{aligned}$$";
+    assert.deepEqual(mathOf(renderMath(aligned + "\n")),
+        [["div", "display", "\\begin{aligned} a &= b \\\\ c &= d \\end{aligned}"]]);
+});
+
+test("math: TeX content is HTML-escaped", () => {
+    const html = renderMath("$a<b & c>d$ and $\"q\"$\n");
+    assert.match(html, /<span class="math-inline">a&lt;b &amp; c&gt;d<\/span>/);
+    assert.deepEqual(mathOf(html).map((m) => m[2]), ["a<b & c>d", "\"q\""]);
+});
+
+test("math: double-backslash delimiters work, single-backslash stay escapes", () => {
+    assert.deepEqual(mathOf(renderMath("\\\\(x^2\\\\) and \\\\[y\\\\]\n")),
+        [["span", "inline", "x^2"], ["span", "display", "y"]]);
+    assert.match(renderMath("\\\\(x\\\\) \\\\[y\\\\] $z$ $$w$$\n"),
+        /<span class="math-inline" data-math-delim="paren">x<\/span> <span class="math-display" data-math-delim="bracket">y<\/span> <span class="math-inline">z<\/span> <span class="math-display">w<\/span>/);
+    assert.equal(renderMath("\\(x\\) and \\[y\\]\n"),
+        "<p data-line=\"0\" data-line-end=\"1\">(x) and [y]</p>\n");
+});
+
+test("math: dollar rules (whitespace, money, escapes)", () => {
+    const none = ["$ x $", "$x $", "$ x$", "$2x$", "$x$5", "\\$x\\$", "costs \\$5 and \\$x\\$", "a $ b", "$$", "$$$$"];
+    for (const src of none) assert.deepEqual(mathOf(renderMath(src + "\n")), [], src);
+    assert.match(renderMath("\\$x\\$\n"), /<p[^>]*>\$x\$<\/p>/);
+    assert.deepEqual(mathOf(renderMath("It costs $5 when $x$ is small\n")), [["span", "inline", "x"]]);
+    assert.match(renderMath("It costs $5 when $x$ is small\n"), /It costs \$5 when <span class="math-inline">x<\/span> is small/);
+    assert.deepEqual(mathOf(renderMath("$x$, $y$.\n")), [["span", "inline", "x"], ["span", "inline", "y"]]);
+});
+
+// The rules util.js's maskCurrencyDollars enforced before KaTeX auto-render:
+// a `$` followed by an ASCII digit is money; `$$` pairs regardless.
+test("math: currency sentences keep today's math/non-math outcome", () => {
+    assert.deepEqual(mathOf(renderMath("peak need is ~$127k, Prolific ~$350M\n")), []);
+    assert.deepEqual(mathOf(renderMath("paid $100/hour\n")), []);
+    assert.deepEqual(mathOf(renderMath("Inline: $a^2 + b^2 = c^2$.\n")), [["span", "inline", "a^2 + b^2 = c^2"]]);
+    assert.deepEqual(mathOf(renderMath("no dollars here\n")), []);
+    assert.equal(renderMath(""), "");
+    assert.deepEqual(mathOf(renderMath("$$5 + 5$$\n")), [["div", "display", "5 + 5"]]);
+    assert.deepEqual(mathOf(renderMath("$$\n1 + 2\n$$\n")), [["div", "display", "\n1 + 2\n"]]);
+    assert.deepEqual(mathOf(renderMath("between $5 and $10 there is $x$\n")), [["span", "inline", "x"]]);
+});
+
+test("math: nothing inside code spans, fences or raw HTML", () => {
+    assert.match(renderMath("`$x$` and `a $ b`\n"), /<code>\$x\$<\/code> and <code>a \$ b<\/code>/);
+    assert.deepEqual(mathOf(renderMath("```\n$x$\n$$\ny\n$$\n```\n")), []);
+    assert.deepEqual(mathOf(renderMath("    $x$\n")), []);
+    assert.deepEqual(mathOf(renderMath("<div>$x$</div>\n")), []);
+    assert.deepEqual(mathOf(renderMath("a <span title=\"$x$\">b</span>\n")), []);
+});
+
+test("math: links, headings and emphasis around math", () => {
+    assert.match(renderMath("[$x$](u)\n"), /<a href="u"><span class="math-inline">x<\/span><\/a>/);
+    assert.match(renderMath("*a $b*c$ d*\n"), /<em>a <span class="math-inline">b\*c<\/span> d<\/em>/);
+    assert.match(renderMath("## Area $x^2$\n"), /<h2[^>]*>Area <span class="math-inline">x\^2<\/span><\/h2>/);
+});
+
+// A `$` that opens math must not pair with a closer past a construct that
+// starts after it: the code span, link or tag wins, as it did before math was
+// tokenized (auto-render only matched within one text node, never in code).
+test("math: code spans, links, tags and emphasis started after an opener win", () => {
+    const cases = [
+        ["[$a](x) and $b$\n", /<a href="x">\$a<\/a> and <span class="math-inline">b<\/span>/, ["b"]],
+        ["Price: [US$](x) costs $b$\n", /<a href="x">US\$<\/a> costs <span class="math-inline">b<\/span>/, ["b"]],
+        ["See $HOME then [docs](http://x/a$b).\n", /See \$HOME then <a href="http:\/\/x\/a\$b">docs<\/a>\./, []],
+        ["Add it to $PATH (see `$PATH`).\n", /Add it to \$PATH \(see <code>\$PATH<\/code>\)\./, []],
+        ["Use $HOME or `${HOME}` here\n", /Use \$HOME or <code>\$\{HOME\}<\/code> here/, []],
+        ["**$x** and y$\n", /<strong>\$x<\/strong> and y\$/, []],
+        ["Mail $me <a@b.co> or $x$\n", /\$me <a href="mailto:a@b.co">a@b.co<\/a> or <span class="math-inline">x<\/span>/, ["x"]],
+        ["Go $to <https://e.x/$> now\n", /\$to <a href="https:\/\/e.x\/\$">https:\/\/e.x\/\$<\/a> now/, []],
+        ["Tag $a <b>bold$</b>\n", /\$a <b>bold\$<\/b>/, []],
+        ["See $HOME then [docs][d] and $b$\n\n[d]: http://x\n", /See \$HOME then <a href="http:\/\/x">docs<\/a> and <span class="math-inline">b<\/span>/, ["b"]],
+        ["See $HOME then [docs] and $b$\n\n[docs]: http://x\n", /See \$HOME then <a href="http:\/\/x">docs<\/a> and <span class="math-inline">b<\/span>/, ["b"]],
+        ["See $HOME then [docs][] and $b$\n\n[docs]: http://x\n", /See \$HOME then <a href="http:\/\/x">docs<\/a> and <span class="math-inline">b<\/span>/, ["b"]]
+    ];
+    for (const [src, re, tex] of cases) {
+        const html = renderMath(src);
+        assert.match(html, re, src);
+        assert.deepEqual(mathOf(html).map((m) => m[2]), tex, src);
+    }
+    // A defined footnote and a resolving wiki-link win; unresolved ones are TeX.
+    const fn = renderMath("$x[^1] and y$\n\n[^1]: n\n");
+    assert.match(fn, /\$x<sup class="footnote-ref">/);
+    assert.deepEqual(mathOf(fn), []);
+    const env = { wikiIndex: { note: "markee-doc://doc/Note.md" } };
+    for (const link of ["[[Note]]", "[[note#Intro|n]]"]) {
+        const html = renderMath("$HOME in " + link + " costs y$\n", env);
+        assert.match(html, /\$HOME in <a href="markee-doc:\/\/doc\/Note\.md(#intro)?" class="markee-wikilink">/, link);
+        assert.deepEqual(mathOf(html), [], link);
+    }
+    assert.deepEqual(mathOf(renderMath("$HOME in [[Missing]] costs y$\n", env)).map((m) => m[2]),
+        ["HOME in [[Missing]] costs y"]);
+});
+
+test("math: brackets, angle brackets and intraword emphasis inside TeX stay math", () => {
+    const cases = {
+        "$x \\in [0,1]$": "x \\in [0,1]",
+        "$\\sqrt[3]{x}$": "\\sqrt[3]{x}",
+        "$a[i][j]$": "a[i][j]",
+        "$(0,1]$": "(0,1]",
+        "$a<b, c>d$": "a<b, c>d",
+        "$a < b > c$": "a < b > c",
+        "*a* then $x* + y$": "x* + y",
+        "*Let $x^* \\in X$ hold*": "x^* \\in X",
+        "$a[i][j]$ and [i]\n\n[k]: http://x": "a[i][j]",
+        "$\\mathbb{Z}[[x]]$": "\\mathbb{Z}[[x]]",
+        "$a[^b]$ and [^c]\n\n[^c]: n": "a[^b]"
+    };
+    for (const [src, tex] of Object.entries(cases)) {
+        assert.deepEqual(mathOf(renderMath(src + "\n")).map((m) => m[2]), [tex], src);
+    }
+    assert.match(renderMath("[see $x_{[0]}$](u)\n"),
+        /<a href="u">see <span class="math-inline">x_\{\[0\]\}<\/span><\/a>/);
+});
+
+test("math: display math inside a paragraph is a span, never a div", () => {
+    const html = renderMath("text\n$$\nx\n$$\n");
+    assert.equal(html, "<p data-line=\"0\" data-line-end=\"4\">text\n<span class=\"math-display\">\nx\n</span></p>\n");
+    assert.deepEqual(mathOf(renderMath("a $$x$$ b\n")), [["span", "display", "x"]]);
+    assert.deepEqual(mathOf(renderMath("$$a$$ and $$b$$\n")), [["span", "display", "a"], ["span", "display", "b"]]);
+    for (const src of ["- a $$x$$\n", "> q \\\\[x\\\\]\n", "| $$x$$ |\n|---|\n"]) {
+        assert.doesNotMatch(renderMath(src), /<div/, src);
+    }
+});
+
+test("math: a $$ block is a stamped div", () => {
+    assert.equal(renderMath("$$\nx\n$$\n", { lineOffset: 2 }),
+        "<div class=\"math-display\" data-line=\"2\" data-line-end=\"5\">\nx\n</div>\n");
+    assert.match(renderMath("$$x$$\n\npara\n"), /^<div class="math-display" data-line="0" data-line-end="1">x<\/div>\n<p data-line="2"/);
+    assert.match(renderMath("$$\nx\n$$\n", { stampKey: "K" }), /data-markee-stamp="K"/);
+});
+
+test("math: $$ blocks in quotes and lists drop the container prefix", () => {
+    assert.deepEqual(mathOf(renderMath("> $$\n> a \\\\ b\n> $$\n")), [["div", "display", "\na \\\\ b\n"]]);
+    assert.deepEqual(mathOf(renderMath("- item\n\n  $$\n  x\n  $$\n")), [["div", "display", "\nx\n"]]);
+    for (const src of [
+        "> $$\n> a\n> $$\n",
+        "- item\n\n  $$\n  x\n  $$\n\n- next\n",
+        "> - a\n>\n>   $$\n>   x\n>   $$\n",
+        "intro\n\n$$\nx\n$$\nafter\n"
+    ]) assertContained(src);
+});
+
+test("math: an unclosed or trailing-text $$ is not a block", () => {
+    assert.equal(renderMath("$$\nx\n\ny\n"), "<p data-line=\"0\" data-line-end=\"2\">$$\nx</p>\n<p data-line=\"3\" data-line-end=\"4\">y</p>\n");
+    assert.deepEqual(mathOf(renderMath("$$x$$ tail\n")), [["span", "display", "x"]]);
+    assert.doesNotMatch(renderMath("$$x$$ tail\n"), /<div/);
+});
+
+test("math: unclosed openers scale linearly", () => {
+    const md = buildNodeRenderer();
+    for (const unit of ["$a ", "\\\\(a ", "\\\\[a ", "$$a\n\n"]) {
+        assertNearLinear((k) => unit.repeat(5000 * k), (s) => md.render(s));
+    }
+    // Every opener's closer lies past a construct that wins over it: the
+    // construct must be found once, not rescanned per opener.
+    for (const tail of ["`c` b$", "[l](u) b$", "<a@b.co> b$", "**z** b$", "[r] b$\n\n[r]: u", "[^1] b$\n\n[^1]: n"]) {
+        assertNearLinear((k) => "**" + "$a ".repeat(5000 * k) + tail, (s) => md.render(s));
+    }
+    const wiki = { wikiIndex: { note: "u" } };
+    assertNearLinear((k) => "$a ".repeat(5000 * k) + "[[Note]] b$", (s) => md.render(s, wiki));
+    assertNearLinear((k) => "$a [[x ".repeat(5000 * k) + "b$", (s) => md.render(s, wiki));
+    // Inside link-label scanning each opener looks for a `]` before its closer.
+    assertNearLinear((k) => "[" + "$a ".repeat(5000 * k) + "] b$", (s) => md.render(s));
+    assertNearLinear((k) => "[".repeat(5000 * k) + "$a b$", (s) => md.render(s));
+    // One unclosed `$$` line followed by a long paragraph: each continuation
+    // line must be searched once, not to the end of the document.
+    assertNearLinear((k) => "$$a\n" + "b\n".repeat(50000 * k), (s) => md.render(s));
+});
+
+test("math: many closed display spans scale linearly", () => {
+    const md = buildNodeRenderer();
+    assertNearLinear((k) => "$$a ".repeat(5000 * k), (s) => md.render(s));
+});

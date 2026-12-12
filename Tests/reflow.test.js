@@ -116,3 +116,18 @@ test("front matter with a ... closer is kept verbatim", () => {
 test("a leading thematic break is reflowed as body, not kept as front matter", () => {
     assert.equal(r("---\n\nwrapped\nline\n\n---\n"), "---\n\nwrapped line\n\n---\n");
 });
+
+test("a $$ display block stays verbatim", () => {
+    const src = "Intro line\nwraps here.\n\n$$\na = b \\\\\nc = d % note\n$$\n";
+    assert.equal(r(src), "Intro line wraps here.\n\n$$\na = b \\\\\nc = d % note\n$$\n");
+});
+
+test("a paragraph whose math spans lines stays verbatim", () => {
+    const src = "Then\n$$\na % comment\nb = c\n$$\nholds.";
+    assert.equal(r(src), src);
+    assert.equal(r("Inline $x % c\ny$ math"), "Inline $x % c\ny$ math");
+});
+
+test("single-line inline math reflows with its paragraph", () => {
+    assert.equal(r("Where $a_1 * b_2$ is\nsmall."), "Where $a_1 * b_2$ is small.");
+});

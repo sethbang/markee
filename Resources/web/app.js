@@ -220,41 +220,40 @@
         });
     }
 
-    // ---- currency masking ---------------------------------------------------
-    // Swap money dollars for a private-use sentinel so KaTeX's auto-render
-    // can't pair them as inline-math delimiters, then put them back. The tag
-    // list mirrors auto-render's own default ignoredTags, so text KaTeX never
-    // looks at is never touched.
-    const CURRENCY_MASK = "\uE000";
-    const MATH_SKIP = "script, noscript, style, textarea, pre, code, option";
+    // ---- math ---------------------------------------------------------------
+    // render-core cut the TeX out before Markdown parsing; typeset each piece
+    // in place. Without KaTeX, or if it throws, the source stays readable
+    // with its delimiters back.
+    const TEXT_CONTENT = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+    // Tag-qualified, so a raw `<form class="math-inline">` (whose named
+    // controls could shadow textContent/classList) is never picked up.
+    const MATH_SELECTOR = "span.math-inline, span.math-display, div.math-display";
+    // What the text reads as without math: `\\(x\\)` in the source is `\(x\)`.
+    const fallbackDelims = (kind, display) =>
+        kind === "paren" ? ["\\(", "\\)"] : kind === "bracket" ? ["\\[", "\\]"] :
+        display ? ["$$", "$$"] : ["$", "$"];
 
-    function eachMathTextNode(root, fn) {
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-            acceptNode(node) {
-                const p = node.parentElement;
-                if (!p || closestOf(p, MATH_SKIP)) return NodeFilter.FILTER_REJECT;
-                return NodeFilter.FILTER_ACCEPT;
+    function renderMath(root) {
+        const els = root.querySelectorAll(MATH_SELECTOR);
+        if (!els.length) return;
+        const katex = window.katex;
+        // One table per render, as auto-render had: a `\gdef` in one formula
+        // is visible to the ones after it.
+        const macros = {};
+        let failure = null;
+        els.forEach((el) => {
+            const tex = TEXT_CONTENT.get.call(el);
+            const display = !classListOf(el).contains("math-inline");
+            try {
+                if (!katex || typeof katex.render !== "function") throw new Error("KaTeX not loaded");
+                katex.render(tex, el, { displayMode: display, throwOnError: false, macros: macros });
+            } catch (e) {
+                if (katex && !failure) failure = e;
+                const d = fallbackDelims(getAttr(el, "data-math-delim"), display);
+                TEXT_CONTENT.set.call(el, d[0] + tex + d[1]);
             }
         });
-        let n;
-        while ((n = walker.nextNode())) fn(n);
-    }
-
-    function maskCurrencyDollarsIn(root) {
-        const { maskCurrencyDollars } = window.markeeUtil;
-        let touched = false;
-        eachMathTextNode(root, (n) => {
-            const masked = maskCurrencyDollars(n.nodeValue, CURRENCY_MASK);
-            if (masked !== n.nodeValue) { n.nodeValue = masked; touched = true; }
-        });
-        return function unmask() {
-            if (!touched) return;
-            eachMathTextNode(root, (n) => {
-                if (n.nodeValue.indexOf(CURRENCY_MASK) !== -1) {
-                    n.nodeValue = n.nodeValue.split(CURRENCY_MASK).join("$");
-                }
-            });
-        };
+        if (failure) post("error", { message: "Math rendering failed: " + errMsg(failure) });
     }
 
     // ---- render -------------------------------------------------------------
@@ -385,27 +384,7 @@
         // outline + task wiring so it can't perturb heading textContent.
         decorateContent(article, payload);
 
-        // KaTeX. Currency dollars are masked out first so prose holding two
-        // amounts ("~$127k … ~$350M") isn't paired into one inline-math run;
-        // the mask is restored either way, including when KaTeX throws.
-        if (window.renderMathInElement) {
-            const unmask = maskCurrencyDollarsIn(article);
-            try {
-                window.renderMathInElement(article, {
-                    delimiters: [
-                        { left: "$$", right: "$$", display: true },
-                        { left: "\\(", right: "\\)", display: false },
-                        { left: "\\[", right: "\\]", display: true },
-                        { left: "$", right: "$", display: false }
-                    ],
-                    throwOnError: false
-                });
-            } catch (e) {
-                post("error", { message: "Math rendering failed: " + errMsg(e) });
-            } finally {
-                unmask();
-            }
-        }
+        renderMath(article);
 
         // Mermaid — the 2.5 MB bundle is loaded on demand only when the
         // document actually contains a diagram. Diagram-free renders never
