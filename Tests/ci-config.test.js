@@ -73,7 +73,7 @@ test("release toolchain is pinned and logged", () => {
         assert.match(j[name], /xcodebuild -version/);
         assert.match(j[name], /swift --version/);
     }
-    const leg = /- os: macos-15\n\s+xcode: (\S+)/.exec(ci);
+    const leg = /- os: macos-15\n(?:\s+(?!- )\w+: .*\n)*?\s+xcode: (\S+)/.exec(ci);
     assert.ok(leg, "ci.yml macos-15 leg names its Xcode");
     assert.equal(leg[1], RELEASE_XCODE, "ci.yml macos-15 leg matches the release Xcode");
     assert.match(jobs(ci)["build-test"], /xcodebuild -version/);
