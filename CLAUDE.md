@@ -400,7 +400,22 @@ two Quick Look extensions under `Contents/PlugIns/`.
 - **Find is JS-owned** (`window.markee.find` / `clearFind`) using the CSS
   Custom Highlight API when available (Range-keyed — no DOM mutation, no
   Export/Print leak), falling back to `window.find`. Swift only drives it and
-  reads `{kind:"findResult", current, total}` back. Do not reintroduce a
+  reads `{kind:"findResult", current, total}` back. `buildFindRanges` groups
+  adjacent text nodes within one block (`FIND_BLOCK_TAGS`; `.katex` counts as one)
+  and matches each group as one string (`findMatchesInSegments` in `util.js`),
+  so a phrase is found across inline markup and highlight.js spans; a group
+  breaks at a block boundary, a `<br>`, image, media or form control
+  (`FIND_BREAK_TAGS`), a skipped subtree (`FIND_REJECT_*`, including button,
+  select and textarea text), and around every SVG text node, so matches never
+  cross a nested list or cell. Element checks are tag-name set lookups and text
+  nodes sharing a parent share a group: it runs per keystroke, so keep it at
+  least as fast as a plain per-node scan.
+  Matching is a `giu` RegExp over the original text, never a lower-cased copy
+  (`İ` lower-cases to two code units and shifted every offset); a whitespace
+  run in the query matches any whitespace run, and a leading run is anchored
+  with a consumed `(^|\S)` prefix rather than lookbehind (WebKit before
+  Safari 16.4, i.e. macOS 13.0-13.2, can't parse it) so it stays linear.
+  Each Range is built in a try/catch. Do not reintroduce a
   `<mark>`-mutation engine or call `webView.find` directly. ⌘E (Use Selection
   for Find; Export HTML is ⌥⇧⌘E) reads `window.markee.selectedText`, seeds
   `findQuery` and writes the system find pasteboard (`findPasteboard`).

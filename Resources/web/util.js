@@ -97,18 +97,82 @@
     }
 
     /**
-     * Case-insensitive, non-overlapping match offsets of `needle` in `haystack`.
-     * Returns 0-based start indices. Empty needle → [].
+     * Find's matcher: a case-insensitive RegExp over the original text, never
+     * a lower-cased copy (`"İ".toLowerCase()` is two code units, which shifted
+     * every later offset). Each whitespace run in the query matches any
+     * whitespace run, so a phrase is found across a soft line break. A
+     * leading run is preceded by `(^|\S)`, consumed and then skipped: without
+     * it a failed `\s+x` rescans a long whitespace run from every position.
+     * (Lookbehind would say this directly, but Safari before 16.4 can't parse
+     * it.) Returns null for a query with nothing to match.
      */
-    function findMatchOffsets(haystack, needle) {
-        const hay = String(haystack || "").toLowerCase();
-        const nee = String(needle || "").toLowerCase();
+    let lastPattern = { query: null, pat: null };
+    function findPattern(query) {
+        const q = String(query || "");
+        if (lastPattern.query !== q) lastPattern = { query: q, pat: compileFindPattern(q) };
+        if (lastPattern.pat) lastPattern.pat.re.lastIndex = 0;
+        return lastPattern.pat;
+    }
+
+    function compileFindPattern(query) {
+        const parts = String(query || "").split(/\s+/);
+        const leading = parts[0] === "";
+        // A trailing run matches one whitespace character, so the highlight
+        // stops at what was typed instead of swallowing a newline and indent.
+        const trailing = parts.length > 1 && parts[parts.length - 1] === "";
+        const body = (trailing ? parts.slice(0, -1) : parts)
+            .map((p) => p.replace(/[\^$\\.*+?()[\]{}|/]/g, "\\$&")).join("\\s+") + (trailing ? "\\s" : "");
+        if (!/\S/.test(String(query || ""))) return null;
+        try {
+            return { re: new RegExp(leading ? "(^|[^\\s])(" + body + ")" : body, "giu"), leading };
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // [start, end) UTF-16 offsets of every non-overlapping match in `text`.
+    function findMatchSpans(text, query) {
+        const pat = findPattern(query);
         const out = [];
-        if (!nee) return out;
-        let from = 0, idx;
-        while ((idx = hay.indexOf(nee, from)) !== -1) {
-            out.push(idx);
-            from = idx + nee.length;
+        if (!pat) return out;
+        const { re, leading } = pat;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            const start = leading ? m.index + m[1].length : m.index;
+            const end = m.index + m[0].length;
+            if (end === start) { re.lastIndex = end + 1; continue; }
+            out.push([start, end]);
+            // The match's last character may be the next leading match's prefix.
+            if (leading) {
+                const c = text.charCodeAt(end - 1);
+                re.lastIndex = end - (c >= 0xDC00 && c <= 0xDFFF && end - 2 >= start ? 2 : 1);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Find over one group of text nodes (adjacent nodes within one block):
+     * `segments` are their texts in document order, matched as one string.
+     * Returns each match as {startSeg, startOff, endSeg, endOff}, end
+     * exclusive; a match starting at a boundary starts in the later segment.
+     */
+    function findMatchesInSegments(segments, query) {
+        const segs = Array.isArray(segments) ? segments.map((x) => String(x == null ? "" : x)) : [];
+        const text = segs.join("");
+        const spans = findMatchSpans(text, query);
+        const out = [];
+        if (!spans.length) return out;
+        const starts = new Array(segs.length);
+        let acc = 0;
+        for (let i = 0; i < segs.length; i++) { starts[i] = acc; acc += segs[i].length; }
+        // Matches come in order, so one forward walk maps them all.
+        let si = 0, ei = 0;
+        for (const [s, e] of spans) {
+            while (si + 1 < segs.length && starts[si + 1] <= s) si++;
+            if (ei < si) ei = si;
+            while (ei + 1 < segs.length && starts[ei + 1] <= e - 1) ei++;
+            out.push({ startSeg: si, startOff: s - starts[si], endSeg: ei, endOff: e - starts[ei] });
         }
         return out;
     }
@@ -155,6 +219,6 @@
         MARKDOWN_EXTENSIONS, isMarkdownPath,
         slugify, pickActiveHeading, scrollBehavior,
         codeLanguageFromClass, wordCount, readingMinutes,
-        headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle
+        headingLinkMarkdown, findMatchesInSegments, shouldSuppressTaskToggle
     };
 });

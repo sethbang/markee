@@ -24,6 +24,7 @@
     const getterOf = (proto, p) => Object.getOwnPropertyDescriptor(proto, p).get;
     const CLASS_LIST = getterOf(EL, "classList");
     const CHILD_NODES = getterOf(Node.prototype, "childNodes");
+    const PARENT_ELEMENT = getterOf(Node.prototype, "parentElement");
     const hasAttr = (e, n) => EL.hasAttribute.call(e, n);
     const getAttr = (e, n) => EL.getAttribute.call(e, n);
     const removeAttr = (e, n) => EL.removeAttribute.call(e, n);
@@ -551,32 +552,88 @@
         }
     }
 
+    // .katex-mathml is KaTeX's visually-hidden MathML twin, and
+    // .markee-quickedit-source the block hidden behind an open edit: matches
+    // there would be counted but never visible. Form controls' text isn't prose.
+    const FIND_REJECT_CLASSES = ".markee-chrome, .markee-quickedit-source, .katex-mathml";
+    const FIND_REJECT_TAGS = new Set(["script", "style", "button", "select", "textarea"]);
+    // Inline but not text: a phrase never runs across one.
+    const FIND_BREAK_TAGS = new Set(["br", "img", "picture", "video", "audio", "iframe", "object", "embed",
+        "canvas", "input"]);
+    // A match never spans two of these. A `.katex` span keeps a formula's
+    // spans one run of text, apart from the prose around it.
+    const FIND_BLOCK_TAGS = new Set(["address", "article", "aside", "blockquote", "caption", "dd", "details",
+        "dialog", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+        "h4", "h5", "h6", "header", "hgroup", "hr", "legend", "li", "main", "menu", "nav", "ol", "p", "pre",
+        "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "ul"]);
+    const LOCAL_NAME = getterOf(EL, "localName");
+    const isFindBlock = (el, name) =>
+        FIND_BLOCK_TAGS.has(name) || (name === "span" && classListOf(el).contains("katex"));
+
+    // The group a text node belongs to: its nearest block (or `root`), or the
+    // node itself inside an SVG, where each Mermaid label stands alone.
+    function findGroupKey(node, root) {
+        let block = null;
+        for (let el = PARENT_ELEMENT.call(node); el && el !== root; el = PARENT_ELEMENT.call(el)) {
+            const name = LOCAL_NAME.call(el);
+            if (name === "svg") return node;
+            if (!block && isFindBlock(el, name)) block = el;
+        }
+        return block || root;
+    }
+
+    // Matches run across the adjacent text nodes of one block (inline markup
+    // and highlight.js split a phrase into many), so the text is gathered into
+    // groups: a new one starts at a block boundary, a <br>, image, media or
+    // form control, a skipped subtree, and for every text node of an SVG.
+    // Element checks are tag-name set lookups, and text nodes sharing a parent
+    // share a group, so a keystroke's walk stays cheap on long documents.
     function buildFindRanges(root, query) {
-        const { findMatchOffsets } = window.markeeUtil;
+        const { findMatchesInSegments } = window.markeeUtil;
         const ranges = [];
-        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        let group = [], groupKey = null, lastParent = null, broken = false;
+        const flush = () => {
+            if (!group.length) return;
+            for (const m of findMatchesInSegments(group.map((n) => n.nodeValue), query)) {
+                try {
+                    const r = document.createRange();
+                    r.setStart(group[m.startSeg], m.startOff);
+                    r.setEnd(group[m.endSeg], m.endOff);
+                    ranges.push(r);
+                } catch (_) { /* one bad node must not abort find */ }
+            }
+            group = [];
+        };
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
             acceptNode(node) {
-                if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
-                const p = node.parentElement;
-                // .katex-mathml is KaTeX's visually-hidden MathML twin, and
-                // .markee-quickedit-source the block hidden behind an open
-                // edit: matches there would be counted but never visible.
-                if (!p || closestOf(p, ".markee-chrome, .markee-quickedit-source, .katex-mathml, script, style")) {
+                if (!(node instanceof Element)) {
+                    return node.nodeValue ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+                }
+                const name = LOCAL_NAME.call(node);
+                if (FIND_REJECT_TAGS.has(name) || matchesOf(node, FIND_REJECT_CLASSES)) {
+                    broken = true;
                     return NodeFilter.FILTER_REJECT;
                 }
-                return NodeFilter.FILTER_ACCEPT;
+                if (FIND_BREAK_TAGS.has(name) || isFindBlock(node, name)) broken = true;
+                return NodeFilter.FILTER_SKIP;
             }
         });
         let node;
         while ((node = walker.nextNode())) {
-            const offsets = findMatchOffsets(node.nodeValue, query);
-            for (const off of offsets) {
-                const r = document.createRange();
-                r.setStart(node, off);
-                r.setEnd(node, off + query.length);
-                ranges.push(r);
+            const parent = PARENT_ELEMENT.call(node);
+            if (!parent) continue;
+            let key = groupKey;
+            // An SVG label's key is the text node itself: never reused.
+            if (parent !== lastParent || broken || !(groupKey instanceof Element)) {
+                key = findGroupKey(node, root);
+                lastParent = parent;
             }
+            if (broken || key !== groupKey || key === node) flush();
+            broken = false;
+            groupKey = key;
+            group.push(node);
         }
+        flush();
         return ranges;
     }
 
@@ -613,9 +670,8 @@
         }
 
         if (q !== findState.query) {
-            findState.query = q;
-            findState.ranges = buildFindRanges(article, q);
-            findState.current = -1;
+            const ranges = buildFindRanges(article, q);
+            findState = { query: q, ranges: ranges, current: -1 };
         }
         const total = findState.ranges.length;
         if (total === 0) { applyFindHighlights(); post("findResult", { current: 0, total: 0 }); return; }

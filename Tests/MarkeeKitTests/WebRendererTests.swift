@@ -543,6 +543,8 @@ final class WebRendererTests: XCTestCase {
             <form id="dup"><input name="id"></form>
             <form id="frm"><input name="closest"><input name="scrollIntoView"></form>
             <form id="txt"><input name="closest"><input name="matches"><input name="getAttribute"><input name="querySelectorAll">findme</form>
+            <p id="pf">lead <form><input name="closest"><input name="tagName"><input name="localName"><input name="parentElement">poisoned <b>phrase</b></form></p>
+            <div>alphaword <form>betaword<input name="localName"></form></div>
 
             <svg id="svgx" width="40" height="20"><a href="other.md"><text id="svgt" x="0" y="15">svgfind</text></a></svg>
 
@@ -574,6 +576,19 @@ final class WebRendererTests: XCTestCase {
             });
             await step('text', () => window.markee.renderedText().includes('task'));
             await step('find', () => { window.markee.find('findme'); return true; });
+            await step('findAcross', () => {
+                window.__posts.length = 0;
+                window.markee.find('poisoned phrase');
+                const hl = CSS.highlights.get('markee-find');
+                return window.__posts.includes('findResult') && Array.from(hl).map((r) => r.toString()).join('|');
+            });
+            // The form is a block even with its localName shadowed, so the
+            // words on either side of its boundary never join.
+            await step('findFormBlock', () => {
+                window.__posts.length = 0;
+                window.markee.find('alphaword betaword');
+                return window.__posts.includes('findResult') && Array.from(CSS.highlights.get('markee-find')).length;
+            });
             await step('scroll', () => { window.markee.scrollToHeading('frm'); return true; });
             const txt = document.getElementById('txt');
             await step('click', () => { txt.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true})); return true; });
@@ -599,6 +614,8 @@ final class WebRendererTests: XCTestCase {
         XCTAssertEqual(obj["export"] as? Bool, true, result)
         XCTAssertEqual(obj["text"] as? Bool, true, result)
         XCTAssertEqual(obj["find"] as? Bool, true, result)
+        XCTAssertEqual(obj["findAcross"] as? String, "poisoned phrase", result)
+        XCTAssertEqual(obj["findFormBlock"] as? Int, 0, result)
         XCTAssertEqual(obj["scroll"] as? Bool, true, result)
         XCTAssertEqual(obj["click"] as? Bool, true, result)
         XCTAssertEqual(obj["context"] as? Bool, true, result)
@@ -608,6 +625,106 @@ final class WebRendererTests: XCTestCase {
         }
         XCTAssertTrue((obj["task"] as? String ?? "").contains("taskToggle"), result)
         XCTAssertEqual(obj["errors"] as? String, "", result)
+    }
+
+    /// Find matches a phrase across the text nodes of one block (inline
+    /// markup, highlight.js spans, a soft line break), never across block
+    /// boundaries, and highlights exactly the matched characters.
+    func test_findMatchesAcrossInlineMarkupWithinOneBlock() async throws {
+        let webRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/web", isDirectory: true)
+        try XCTSkipUnless(FileManager.default.fileExists(
+            atPath: webRoot.appendingPathComponent("vendor/markdown-it/markdown-it.min.js").path),
+            "run `just fetch-vendor` first")
+        let renderer = WebRenderer(docRoot: URL(fileURLWithPath: NSTemporaryDirectory()), webRoot: webRoot)
+        try await renderer.loadTemplate()
+        try await withTimeout(seconds: 20) { try await renderer.waitUntilReady() }
+        let source = """
+            ```js
+            function foo() {}
+            ```
+
+            Some **bold** text here.
+
+            a phrase across a soft
+            line break
+
+            <ul><li>alpha<ul><li>x</li></ul>omega</li></ul>
+
+            <ul><li>gamma <ul><li></li></ul> delta</li></ul>
+
+            pre <style>x</style>post
+
+            end of one
+
+            start of two
+
+            İstanbul foo
+
+            cell one | cell two
+            --- | ---
+            left | right
+
+            Then $y^2$ math
+
+            hard\\
+            break
+
+            <svg width="40" height="20"><text>ab</text><text>cd</text></svg>
+
+            left ![pic](p.png) right of image
+
+            - [ ] task item text
+            """
+        let result = try await renderer.webView.callAsyncJavaScript("""
+            await window.markee.render({source: src, fileName: 'f.md', readOnly: false});
+            const posts = [];
+            const h = window.webkit.messageHandlers.markee, orig = h.postMessage.bind(h);
+            h.postMessage = (m) => { if (m.kind === 'findResult') posts.push(m); return orig(m); };
+            const out = {};
+            for (const q of ['function foo', 'bold text', 'SOFT LINE', 'alphaomega', 'gamma delta', 'pre post', 'one start',
+                             'İstanbul foo', 'foo', 'one cell', 'left right', 'y2', 'then y', 'hard break', 'abcd',
+                             'left right of', 'task item', 'nonexistent']) {
+                posts.length = 0;
+                let err = '';
+                try { window.markee.clearFind(); window.markee.find(q); } catch (e) { err = 'threw: ' + e; }
+                const hl = CSS.highlights.get('markee-find');
+                out[q] = {total: posts.length ? posts[0].total : 'none', err,
+                          texts: hl ? Array.from(hl).map((r) => r.toString()) : []};
+            }
+            return JSON.stringify(out);
+            """, arguments: ["src": source], contentWorld: .page) as? String ?? ""
+        let obj = try JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: [String: Any]] ?? [:]
+        func total(_ q: String) -> Int? { obj[q]?["total"] as? Int }
+        func texts(_ q: String) -> [String] { obj[q]?["texts"] as? [String] ?? [] }
+        XCTAssertEqual(total("function foo"), 1, result)
+        XCTAssertEqual(texts("function foo"), ["function foo"], result)
+        XCTAssertEqual(total("bold text"), 1, result)
+        XCTAssertEqual(texts("bold text"), ["bold text"], result)
+        XCTAssertEqual(total("SOFT LINE"), 1, result)
+        XCTAssertEqual(total("alphaomega"), 0, result)
+        // Same block on both sides: only entering the nested list, or the
+        // skipped <style>, splits the text.
+        XCTAssertEqual(total("gamma delta"), 0, result)
+        XCTAssertEqual(total("pre post"), 0, result)
+        XCTAssertEqual(total("one start"), 0, result)
+        XCTAssertEqual(total("one cell"), 0, result)
+        XCTAssertEqual(total("left right"), 0, result)
+        XCTAssertEqual(total("İstanbul foo"), 1, result)
+        XCTAssertEqual(total("foo"), 2, result)
+        XCTAssertEqual(texts("foo"), ["foo", "foo"], result)
+        // KaTeX output is one run of text: a match may cross its spans, but
+        // not out of the math into the surrounding prose.
+        XCTAssertEqual(total("y2"), 1, result)
+        XCTAssertEqual(total("then y"), 0, result)
+        XCTAssertEqual(total("hard break"), 0, result)
+        XCTAssertEqual(total("abcd"), 0, result)
+        // An image breaks the run; a task's text is still found past its box.
+        XCTAssertEqual(total("left right of"), 0, result)
+        XCTAssertEqual(texts("task item"), ["task item"], result)
+        XCTAssertEqual(total("nonexistent"), 0, result)
+        for (q, v) in obj { XCTAssertEqual(v["err"] as? String, "", "\(q): \(result)") }
     }
 
     /// `[Top](#top)` must reach a legacy `<a name="top">` anchor when no
