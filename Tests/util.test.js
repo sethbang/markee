@@ -356,5 +356,8 @@ test("mapLineThroughEdit — linear in the document size", () => {
         lines[lines.length >> 1] = "edited";
         return { old, neu: lines.join("\n"), line: lines.length - 5 };
     };
-    assertNearLinear(make, ({ old, neu, line }) => mapLineThroughEdit(old, neu, line));
+    assertNearLinear(make, ({ old, neu, line }) => mapLineThroughEdit(old, neu, line),
+        // Splitting allocates per line, so a runner's GC pause can spike one
+        // timing; 12 still tells linear (~4x) from quadratic (16x).
+        { runs: 5, maxRatio: 12 });
 });

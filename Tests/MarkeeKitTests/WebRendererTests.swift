@@ -605,6 +605,11 @@ final class WebRendererTests: XCTestCase {
     func test_quickEditOpeningEndsReanchoring() async throws {
         let (renderer, window) = try await mermaidWindowRenderer()
         defer { window.orderOut(nil) }
+        // WebKit 27 anchors scrolling natively (overflow-anchor); this test
+        // checks that our re-anchoring stays off, so it turns the native one off.
+        let native = try await renderer.webView.evaluateJavaScript(
+            "document.documentElement.style.overflowAnchor = 'none'; CSS.supports('overflow-anchor', 'auto')") as? Bool
+        print("WebKit native overflow-anchor support: \(String(describing: native))")
         let doc = "# Title\n\n```mermaid\ngraph TD; A-->B\n```\n\n" +
             Self.filler + "\n\nTARGET paragraph.\n\n" + Self.filler + "\n"
         _ = try await renderNow(renderer, doc)
@@ -626,6 +631,11 @@ final class WebRendererTests: XCTestCase {
     func test_boxlessAnchorIsNotReapplied() async throws {
         let (renderer, window) = try await mermaidWindowRenderer()
         defer { window.orderOut(nil) }
+        // WebKit 27 anchors scrolling natively (overflow-anchor); this test
+        // checks that our re-anchoring stays off, so it turns the native one off.
+        let native = try await renderer.webView.evaluateJavaScript(
+            "document.documentElement.style.overflowAnchor = 'none'; CSS.supports('overflow-anchor', 'auto')") as? Bool
+        print("WebKit native overflow-anchor support: \(String(describing: native))")
         let doc = "# Title\n\n```mermaid\ngraph TD; A-->B\n```\n\n" +
             Self.filler + "\n\nTARGET " + (1...80).map { "word\($0)" }.joined(separator: " ") + "\n\n" +
             Self.filler + "\n"
