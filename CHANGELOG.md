@@ -114,6 +114,9 @@ All notable changes to Markee are documented here. Format roughly follows
   it, so `\\` row breaks in `aligned`/`cases`, `\{…\}`, `\%`, `a*b*c` and
   `f'(x)` render correctly, and `\\(…\\)` / `\\[…\\]` work. Amounts like $5
   still stay plain text.
+- Find matches phrases across bold, italic, links, inline code and
+  highlighted code within a paragraph or block, and no longer misplaces
+  highlights (or stops counting) in text containing a capital İ.
 
 ### Added
 - Local audio and video embedded in a document are served with proper media

@@ -5,11 +5,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const fs = require("node:fs");
+const { assertNearLinear } = require("./support/scaling.js");
 
 const {
     slugify, pickActiveHeading,
     codeLanguageFromClass, wordCount, readingMinutes,
-    headingLinkMarkdown, findMatchOffsets, shouldSuppressTaskToggle,
+    headingLinkMarkdown, findMatchesInSegments, shouldSuppressTaskToggle,
     scrollBehavior, MARKDOWN_EXTENSIONS, isMarkdownPath
 } = require(path.join(__dirname, "..", "Resources", "web", "util.js"));
 
@@ -171,11 +172,91 @@ test("headingLinkMarkdown — file names with spaces, parentheses, angle bracket
     assert.equal(headingLinkMarkdown("Intro", "C#.md", "intro"), "[Intro](C%23.md#intro)");
 });
 
-test("findMatchOffsets — case-insensitive, non-overlapping", () => {
-    assert.deepEqual(findMatchOffsets("aXaXa", "x"), [1, 3]);
-    assert.deepEqual(findMatchOffsets("AaAa", "aa"), [0, 2]);
-    assert.deepEqual(findMatchOffsets("hello", "z"), []);
-    assert.deepEqual(findMatchOffsets("abc", ""), []);
+const starts = (text, q) => findMatchesInSegments([text], q).map((m) => m.startOff);
+
+test("findMatchesInSegments — case-insensitive, non-overlapping", () => {
+    assert.deepEqual(starts("aXaXa", "x"), [1, 3]);
+    assert.deepEqual(starts("AaAa", "aa"), [0, 2]);
+    assert.deepEqual(starts("aaaa", "aa"), [0, 2]);
+    assert.deepEqual(starts("aaa", "aa"), [0]);
+    assert.deepEqual(starts("hello", "z"), []);
+    assert.deepEqual(starts("abc", ""), []);
+});
+
+test("findMatchesInSegments — offsets index the original string, never a lower-cased copy", () => {
+    assert.deepEqual(starts("İstanbul foo", "foo"), [9]);
+    assert.deepEqual(starts("istanbul İstanbul", "İSTANBUL"), [9]);
+});
+
+// Each match as the text it covers, so a drifted offset shows as wrong text.
+const covered = (segs, ms) => ms.map((m) => {
+    let s = "";
+    for (let i = m.startSeg; i <= m.endSeg; i++) {
+        s += segs[i].slice(i === m.startSeg ? m.startOff : 0, i === m.endSeg ? m.endOff : segs[i].length);
+    }
+    return s;
+});
+
+test("findMatchesInSegments — maps matches back to segment offsets", () => {
+    const segs = ["function", " ", "foo", "() {}"];
+    const ms = findMatchesInSegments(segs, "function foo");
+    assert.deepEqual(ms, [{ startSeg: 0, startOff: 0, endSeg: 2, endOff: 3 }]);
+    assert.deepEqual(covered(["bold", " text"], findMatchesInSegments(["bold", " text"], "bold text")), ["bold text"]);
+    assert.deepEqual(findMatchesInSegments(["ab", "cd"], "b"), [{ startSeg: 0, startOff: 1, endSeg: 0, endOff: 2 }]);
+    // A match starting exactly at a boundary starts in the later segment.
+    assert.deepEqual(findMatchesInSegments(["ab", "cd"], "cd"), [{ startSeg: 1, startOff: 0, endSeg: 1, endOff: 2 }]);
+    assert.deepEqual(findMatchesInSegments(["xa", "Ax", "aA"], "aa").length, 2);
+    assert.deepEqual(findMatchesInSegments([], "a"), []);
+    assert.deepEqual(findMatchesInSegments(["abc"], ""), []);
+});
+
+test("findMatchesInSegments — case-insensitive without length drift", () => {
+    const segs = ["İstanbul ", "FOO"];
+    assert.deepEqual(covered(segs, findMatchesInSegments(segs, "foo")), ["FOO"]);
+    assert.deepEqual(findMatchesInSegments(["İİ ab"], "ab"), [{ startSeg: 0, startOff: 3, endSeg: 0, endOff: 5 }]);
+});
+
+test("findMatchesInSegments — ß does not fold to ss", () => {
+    assert.deepEqual(covered(["Straße STRASSE"], findMatchesInSegments(["Straße STRASSE"], "straße")), ["Straße"]);
+});
+
+test("findMatchesInSegments — a whitespace run matches any whitespace run", () => {
+    const segs = ["a phrase across a soft", "\n", "line break"];
+    assert.deepEqual(covered(segs, findMatchesInSegments(segs, "soft line")), ["soft\nline"]);
+    assert.deepEqual(covered(["a  \t b"], findMatchesInSegments(["a  \t b"], "a b")), ["a  \t b"]);
+    assert.deepEqual(covered(["x a b"], findMatchesInSegments(["x a b"], " a")), [" a"]);
+    assert.deepEqual(covered(["a b"], findMatchesInSegments(["a b"], "a ")), ["a "]);
+    // A trailing run takes one whitespace character, not the run after it.
+    assert.deepEqual(findMatchesInSegments(["foo\n    bar"], "foo "), [{ startSeg: 0, startOff: 0, endSeg: 0, endOff: 4 }]);
+    assert.deepEqual(covered(["foo   bar"], findMatchesInSegments(["foo   bar"], "foo  ")), ["foo "]);
+    assert.deepEqual(covered(["x a  b"], findMatchesInSegments(["x a  b"], " a ")), [" a "]);
+    assert.deepEqual(findMatchesInSegments(["a b c"], " "), []);
+    assert.deepEqual(findMatchesInSegments(["a b c"], " \n\t"), []);
+    // Leading whitespace: every whitespace-preceded word, back to back.
+    assert.deepEqual(covered(["a a a"], findMatchesInSegments(["a a a"], " a")), [" a", " a"]);
+    assert.deepEqual(covered(["  a"], findMatchesInSegments(["  a"], " a")), ["  a"]);
+    assert.deepEqual(covered(["x😀 a😀 a"], findMatchesInSegments(["x😀 a😀 a"], " a")), [" a", " a"]);
+    assert.deepEqual(covered(["😀 😀 😀"], findMatchesInSegments(["😀 😀 😀"], " 😀")), [" 😀", " 😀"]);
+});
+
+test("findMatchesInSegments — RegExp syntax in the query is literal", () => {
+    for (const q of ["-", "/", "]", "(", ".", "*", "a-b", "x/y", "[1]", "(c)", "a.b", "a*", "$5", "^x", "a|b",
+        "\\d", "{2}", "?", "+"]) {
+        const hay = "zz " + q + " zz";
+        assert.deepEqual(covered([hay], findMatchesInSegments([hay], q)), [q], q);
+    }
+    assert.deepEqual(findMatchesInSegments(["abc"], "."), []);
+    assert.deepEqual(findMatchesInSegments(["aaa"], "a*"), []);
+    assert.deepEqual(findMatchesInSegments(["aaa"], "\\"), []);
+});
+
+test("findMatchesInSegments — scales linearly with segments and whitespace runs", () => {
+    assertNearLinear((k) => Array.from({ length: 20000 * k }, (_, i) => (i % 2 ? " " : "word")),
+        (segs) => findMatchesInSegments(segs, "word word"));
+    assertNearLinear((k) => [" ".repeat(20000 * k) + "b"], (segs) => findMatchesInSegments(segs, " a"));
+    assertNearLinear((k) => [" ".repeat(20000 * k) + "b"], (segs) => findMatchesInSegments(segs, " \t a"));
+    assertNearLinear((k) => ["a" + " ".repeat(20000 * k) + "c"], (segs) => findMatchesInSegments(segs, "a b"));
+    assertNearLinear((k) => Array.from({ length: 20000 * k }, () => " "), (segs) => findMatchesInSegments(segs, " a"));
 });
 
 test("shouldSuppressTaskToggle — a plain click still toggles", () => {
